@@ -1,0 +1,851 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Threading.Channels;
+
+namespace WareSync;
+
+public record Heartbeat(int Term, bool Leader, int StateTerm, int Version, int Threads, bool Worker, bool Searching);
+public record VoteReq(int Term, int StateTerm, int Version, bool Forced);
+public record ZoneTask(long Id, int Round, int Term, int Version, int[] Pickers, int Threads, int Ms);
+public record ZoneResult(long Id, int Round, SubResult[] Parts);
+public record PriceReq(int Epoch, Delta Change);
+public record OrderReq(string Req, int Origin, Order[] Orders, int Epoch);
+public record OrderReply(int Accepted, int Rejected, string Note);
+public record Command(string Name, int Arg);
+public record Packed(int Term, int Version);
+
+/// One laptop. It hosts whatever departments the cluster assigns to it, plus a zone worker.
+public class Node(ClusterCfg cfg, int me, int threads)
+{
+    readonly Mesh net = new(cfg, me);
+    readonly object voteLock = new();
+    readonly SemaphoreSlim commitLock = new(1), workLock = new(1);
+    readonly ConcurrentDictionary<int, Heartbeat> beats = new();
+    readonly ConcurrentDictionary<int, long> linkedAt = new(), benchedUntil = new();
+    volatile State? state;
+    volatile int term, votedTerm, leader;           // leader 0 = unknown
+    long leaderSeen = Environment.TickCount64;
+    volatile bool workerOn = true, searching, frozen, comparing;
+    volatile int slowMs, compareSec, mismatches;
+    int round, latestRound, latestTerm;
+    long taskId = Random.Shared.NextInt64(1L << 40) << 12;
+
+    bool IsLeader => leader == me;
+    static long Now => Environment.TickCount64;
+    NodeCfg Cfg(int id) => cfg.Nodes.First(n => n.Id == id);
+    string Who(int id) => cfg.Nodes.FirstOrDefault(n => n.Id == id) is { } n ? $"laptop {id} ({n.Name})" : "nobody";
+    int Home(Dept d) => cfg.Nodes.First(n => n.Departments.Contains(d)).Id;
+
+    // ---------------------------------------------------------------- start
+    public void Start()
+    {
+        Ui.Say("NODE", $"{Who(me)} listening on port {Cfg(me).Port} with {threads} search threads");
+        net.OnLink = (id, up) =>
+        {
+            linkedAt[id] = Now;
+            if (up)
+            {
+                Ui.Block("LAPTOPS CONNECTING");
+                Ui.Say("NETWORK", $"connected to {Who(id)}", ConsoleColor.Green);
+            }
+            else
+            {
+                beats.TryRemove(id, out _);
+                Ui.Block("LAPTOP LOST");
+                Ui.Say("NETWORK", $"{Who(id)} is lost", ConsoleColor.Red);
+            }
+        };
+        net.On<Heartbeat>("beat", OnBeat, true);
+        net.On<VoteReq>("vote", OnVote, true);
+        net.On<State>("full", OnFull, true);
+        net.On<Delta>("commit", OnCommit, true);
+        net.On<int>("needsync", (from, _) =>
+        {
+            if (IsLeader && state is { } s)
+            {
+                Ui.Say("PICKING", $"sending a full copy of the plan (version {s.Version}) to {Who(from)}");
+                net.Post(from, "full", s);
+            }
+            return Done(null);
+        }, true);
+        net.On<ZoneTask>("task", OnTask);
+        net.On<ZoneResult>("result", OnResult, true);
+        net.On<PriceReq>("packing", (_, q) => Done(Packing(q)));
+        net.On<PriceReq>("routing", (_, q) => Done(Routing(q)));
+        net.On<Packed>("dispatch", OnPacked);
+        net.On<OrderReq>("order", OrderManagement);
+        net.On<OrderReq>("reserve", (_, q) => Done(Inventory(q)));
+        net.On<OrderReq>("plan", async (_, q) => await PlanOrders(q));
+        net.On<Command>("cmd", async (_, c) => await LeaderCommand(c));
+        net.On<int>("race", (from, item) =>
+        {
+            _ = Submit([new Order(-1, [item], 0, 5)], $"last unit of item {item}");
+            return Done(null);
+        });
+        net.On<int>("takeover", (_, _) => { _ = Elect(true); return Done(null); });
+        net.Start();
+        _ = Loop(300, SendBeat);
+        _ = Loop(150, WatchLeader);
+        _ = Loop(300, ManageDepartments);
+        _ = Task.Run(Planner);
+    }
+
+    static Task<object?> Done(object? x) => Task.FromResult(x);
+
+    static async Task Loop(int ms, Func<Task> body)
+    {
+        await Task.Yield();
+        while (true)
+        {
+            try { await body(); } catch (Exception e) { Ui.Say("NODE", e.Message, ConsoleColor.DarkYellow); }
+            await Task.Delay(ms);
+        }
+    }
+
+    // ---------------------------------------------------------------- heartbeats and choosing the coordinator
+    Task SendBeat()
+    {
+        var s = state;
+        var hb = new Heartbeat(term, IsLeader, s?.Term ?? 0, s?.Version ?? 0, threads, workerOn, searching);
+        beats[me] = hb;
+        foreach (var n in cfg.Nodes) if (n.Id != me) net.Post(n.Id, "beat", hb);
+        return Task.CompletedTask;
+    }
+
+    Task<object?> OnBeat(int from, Heartbeat h)
+    {
+        beats[from] = h;
+        lock (voteLock)
+        {
+            if (h.Term > term)
+            {
+                if (IsLeader) StepDown($"{Who(from)} has the newer term {h.Term}");
+                term = h.Term;
+            }
+            if (!h.Leader || h.Term < term) return Done(null);
+            if (leader != from) Ui.Say("NODE", $"the coordinator is {Who(from)}, term {h.Term}", ConsoleColor.Cyan);
+            leader = from; leaderSeen = Now;
+            searching = h.Searching;                                         // so a new coordinator carries on
+        }
+        var s = state;
+        if (s == null || s.Term != h.StateTerm || s.Version != h.Version)
+        {
+            // Two wrong beats in a row: a commit was missed, ask for a full copy.
+            if (++mismatches >= 2) { mismatches = -4; net.Post(from, "needsync", 0); }
+        }
+        else mismatches = 0;
+        return Done(null);
+    }
+
+    void StepDown(string why)
+    {
+        leader = 0; leaderSeen = Now; frozen = false;
+        Ui.Say("PICKING", $"stepping down as coordinator: {why}", ConsoleColor.Red);
+    }
+
+    async Task WatchLeader()
+    {
+        if (IsLeader)
+        {
+            if (!net.Quorum && !frozen)
+            {
+                frozen = true;
+                Ui.Say("PICKING", $"only {net.AliveCount} of {cfg.Nodes.Length} laptops here, no majority: plan frozen at version {state?.Version}, nothing new is accepted", ConsoleColor.Red);
+            }
+            else if (net.Quorum && frozen)
+            {
+                frozen = false;
+                Ui.Say("PICKING", "a majority of laptops is connected again", ConsoleColor.Green);
+            }
+            return;
+        }
+        // The laptop that is home to Picking goes first at startup; later the timeout decides.
+        // Cut off from the others: do not start an election the moment the network returns.
+        if (!net.Quorum) { leaderSeen = Now; return; }
+        int wait = state == null ? (Home(Dept.Picking) == me ? 800 : 5000 + me * 500) : 2500 + me * 400;
+        if (Now - Interlocked.Read(ref leaderSeen) > wait) await Elect(false);
+    }
+
+    async Task Elect(bool forced)
+    {
+        int t; State? s = state;
+        lock (voteLock)
+        {
+            if (IsLeader) return;
+            t = ++term; votedTerm = t; leader = 0; leaderSeen = Now;
+        }
+        Ui.Block("CHOOSING A COORDINATOR");
+        Ui.Say("NODE", $"{(forced ? "taking over" : "no coordinator")}: asking for votes, term {t}", ConsoleColor.Yellow);
+        var req = new VoteReq(t, s?.Term ?? 0, s?.Version ?? 0, forced);
+        var asks = cfg.Nodes.Where(n => n.Id != me && net.Alive(n.Id)).Select(async n =>
+        {
+            try { return await net.Call<bool>(n.Id, "vote", req, 1000); } catch { return false; }
+        });
+        int votes = 1 + (await Task.WhenAll(asks)).Count(v => v);
+        // Take the write lock before announcing ourselves, so nothing is planned on an old term.
+        await commitLock.WaitAsync();
+        try
+        {
+            lock (voteLock)
+            {
+                if (term != t || votes <= cfg.Nodes.Length / 2)
+                {
+                    if (term == t) leaderSeen = Now - Random.Shared.Next(1500);
+                    return;
+                }
+                leader = me;
+            }
+            Ui.Say("PICKING", $"this laptop is now the coordinator ({votes} of {cfg.Nodes.Length} votes, term {t})", ConsoleColor.Green);
+            s = state;
+            if (s == null)
+            {
+                s = Rules.NewWarehouse(cfg);
+                s = s with { Hosts = Enum.GetValues<Dept>().Select(Home).ToArray() };
+                Ui.Say("PICKING", $"new warehouse: {s.Orders.Length} orders, {s.Routes.Length} pickers, {s.Machines} packing machines");
+                Ui.Say("PICKING", $"simple starting plan: {Ui.Score(s.Sched)}");
+            }
+            var hosts = (int[])s.Hosts.Clone(); var epochs = (int[])s.Epochs.Clone();
+            Place(hosts, epochs, false);
+            var mine = s with { Term = t, Version = s.Version + 1, Hosts = hosts, Epochs = epochs };
+            state = mine;
+            AnnounceDepartments(s, mine);
+            await Replicate("full", mine);
+            Ui.Departments(mine, Who);
+        }
+        finally { commitLock.Release(); }
+    }
+
+    /// A vote goes only to a laptop whose plan is at least as new as ours, once per term,
+    /// and never while we can still hear a working coordinator.
+    Task<object?> OnVote(int from, VoteReq q)
+    {
+        lock (voteLock)
+        {
+            var s = state; int st = s?.Term ?? 0, sv = s?.Version ?? 0;
+            bool coordinatorFine = !q.Forced && (IsLeader ? net.Quorum : leader != 0 && leader != from && Now - leaderSeen < 1500);
+            bool fresh = q.StateTerm > st || (q.StateTerm == st && q.Version >= sv);
+            if (q.Term <= term || q.Term <= votedTerm || coordinatorFine || !fresh) return Done(false);
+            if (IsLeader) StepDown($"handing over to {Who(from)}");
+            term = q.Term; votedTerm = q.Term; leader = 0; leaderSeen = Now;
+            return Done(true);
+        }
+    }
+
+    // ---------------------------------------------------------------- replicated state: one writer, a copy everywhere
+    Task<object?> OnFull(int from, State s)
+    {
+        if (s.Term < term) throw new InvalidOperationException("old term");
+        var old = state;
+        state = s; mismatches = 0;
+        ForgetReserved(s.Done);
+        if (old == null) Ui.Say("NODE", $"received a copy of the warehouse data, plan version {s.Version}");
+        else if (old.Term < s.Term && old.Version >= s.Version) Ui.Say("NODE", $"dropped my unconfirmed version {old.Version}, now at version {s.Version} of term {s.Term}", ConsoleColor.Yellow);
+        else if (old.Version != s.Version) Ui.Say("NODE", $"caught up from plan version {old.Version} to {s.Version}");
+        AnnounceDepartments(old, s);
+        return Done(true);
+    }
+
+    Task<object?> OnCommit(int from, Delta d)
+    {
+        var old = state;
+        if (d.Term < term) throw new InvalidOperationException("old term");
+        if (old == null || old.Term != d.Term || old.Version != d.Prev) throw new InvalidOperationException("needs a full copy");
+        Install(old, d);
+        return Done(true);
+    }
+
+    void Install(State old, Delta d)
+    {
+        var s = Rules.Apply(old, d);
+        state = s;
+        if (d.Req != null) ForgetReserved([d.Req]);
+        AnnounceDepartments(old, s);
+        if (d.Routes != null && s.Hosts[(int)Dept.Packing] == me)
+            net.Post(s.Hosts[(int)Dept.Dispatch], "dispatch", new Packed(s.Term, s.Version));
+    }
+
+    void AnnounceDepartments(State? old, State s)
+    {
+        foreach (var d in Enum.GetValues<Dept>())
+        {
+            int was = old?.Hosts[(int)d] ?? 0, now = s.Hosts[(int)d];
+            if (was == now || (now != me && was != me)) continue;
+            Ui.Block(old == null ? "DEPARTMENTS STARTING" : "DEPARTMENTS MOVED");
+            if (now == me) Ui.Say(Ui.Name(d), $"now runs on this laptop (ownership number {s.Epochs[(int)d]}), using its copy of the data", ConsoleColor.Green);
+            else if (was == me) Ui.Say(Ui.Name(d), $"moved to {Who(now)}", ConsoleColor.Yellow);
+        }
+    }
+
+    /// True once a majority of laptops hold the change, so losing any one laptop cannot lose it.
+    async Task<bool> Replicate(string type, object body)
+    {
+        var left = cfg.Nodes.Where(n => n.Id != me && net.Alive(n.Id)).Select(async n =>
+        {
+            try { return await net.Call<bool>(n.Id, type, body, 2000); } catch { return false; }
+        }).ToList();
+        int copies = 1;
+        while (copies <= cfg.Nodes.Length / 2 && left.Count > 0)
+        {
+            var t = await Task.WhenAny(left);
+            left.Remove(t);
+            if (await t) copies++;
+        }
+        return copies > cfg.Nodes.Length / 2;
+    }
+
+    /// The only place where a new plan version is created.
+    async Task<State?> Commit(Func<State, Task<Delta?>> make)
+    {
+        await commitLock.WaitAsync();
+        try
+        {
+            if (!IsLeader || state is not { } s || s.Term != term) throw new IOException("this laptop is not the coordinator");
+            if (!net.Quorum) throw new IOException("no majority of laptops, the plan is frozen");
+            var d = await make(s);
+            if (d == null) return null;
+            if (Rules.Check(Rules.Apply(s, d)) is { } bad) throw new InvalidOperationException("plan rejected: " + bad);
+            lock (voteLock)
+            {
+                if (!IsLeader || s.Term != term) throw new IOException("the coordinator has changed");
+                Install(s, d);
+            }
+            if (!await Replicate("commit", d)) throw new IOException("the change is not yet on a majority of laptops");
+            return state;
+        }
+        finally { commitLock.Release(); }
+    }
+
+    // ---------------------------------------------------------------- departments move when their laptop is lost
+    bool Place(int[] hosts, int[] epochs, bool goHome)
+    {
+        bool changed = false;
+        foreach (var d in Enum.GetValues<Dept>())
+        {
+            int i = (int)d, to = hosts[i], home = Home(d);
+            if (d == Dept.Picking) to = me;                                  // Picking is always the coordinator
+            else if (!net.Alive(to))
+                to = cfg.Nodes.Where(n => net.Alive(n.Id)).OrderBy(n => hosts.Count(h => h == n.Id)).ThenBy(n => n.Id).First().Id;
+            else if (goHome && to != home && net.Alive(home) && Now - linkedAt.GetValueOrDefault(home) > 4000
+                     && beats.TryGetValue(home, out var b) && b.Version > 0 && b.StateTerm == term) to = home;
+            if (to == hosts[i]) continue;
+            hosts[i] = to; epochs[i]++; changed = true;
+        }
+        return changed;
+    }
+
+    async Task ManageDepartments()
+    {
+        if (!IsLeader || !net.Quorum || state is not { } seen || seen.Term != term) return;
+        if (!Place((int[])seen.Hosts.Clone(), (int[])seen.Epochs.Clone(), true)) return;
+        var after = await Commit(s =>
+        {
+            var hosts = (int[])s.Hosts.Clone(); var epochs = (int[])s.Epochs.Clone();
+            return Task.FromResult(Place(hosts, epochs, true)
+                ? new Delta(term, s.Version, "departments moved", s.Sched) { Hosts = hosts, Epochs = epochs } : null);
+        });
+        if (after == null) return;
+        Ui.Block("DEPARTMENTS MOVED");
+        foreach (var d in Enum.GetValues<Dept>())
+            if (after.Hosts[(int)d] != seen.Hosts[(int)d]) Ui.Say("PICKING", $"{Ui.Name(d)} moved from {Who(seen.Hosts[(int)d])} to {Who(after.Hosts[(int)d])}", ConsoleColor.Cyan);
+        Ui.Departments(after, Who);
+    }
+
+    /// Every request to a department carries the ownership number, so a laptop that lost a
+    /// department but does not know it yet can neither answer nor be asked for it.
+    State Own(Dept d, int epoch)
+    {
+        if (state is not { } s || s.Hosts[(int)d] != me) throw new InvalidOperationException($"{Ui.Name(d)} is not on {Who(me)}");
+        if (s.Epochs[(int)d] != epoch) throw new InvalidOperationException($"{Ui.Name(d)}: old ownership number {epoch} refused");
+        return s;
+    }
+
+    // ---------------------------------------------------------------- Packing, Routing, Dispatch
+    State Proposed(Dept d, PriceReq q)
+    {
+        var s = Own(d, q.Epoch);
+        if (s.Term != q.Change.Term || s.Version != q.Change.Prev) throw new InvalidOperationException($"{Ui.Name(d)} has another plan version");
+        return Rules.Apply(s, q.Change);
+    }
+
+    Sched Packing(PriceReq q)
+    {
+        var p = Proposed(Dept.Packing, q);
+        var sc = Rules.Schedule(p, p.Routes, p.Mach, p.Orders);
+        Ui.Live("PACKING", $"checked version {p.Version}: {sc.Conflicts:N0} orders wanted a busy machine, {sc.Moved:N0} moved to a free one, {sc.Conflicts - sc.Moved:N0} wait in line");
+        return sc;
+    }
+
+    double Routing(PriceReq q)
+    {
+        var p = Proposed(Dept.Routing, q);
+        double d = Rules.TotalDistance(p, p.Routes);
+        Ui.Live("ROUTING", $"measured version {p.Version}: {d / 1000:F1} km of walking");
+        return d;
+    }
+
+    long dispatchShown;
+    Task<object?> OnPacked(int from, Packed p)
+    {
+        if (state is { } s && s.Hosts[(int)Dept.Dispatch] == me && s.Term == p.Term && Now - dispatchShown > 1000)
+        {
+            dispatchShown = Now;
+            var (trucks, n) = Rules.Shipments(s);
+            Ui.Live("DISPATCH", $"{n:N0} orders on {trucks} trucks, {n - s.Sched.LateOrders:N0} on time, {s.Sched.LateOrders:N0} late");
+        }
+        return Done(null);
+    }
+
+    /// The coordinator asks Packing and Routing, wherever they run now, to check a change.
+    async Task<Delta> Price(State s, Delta d)
+    {
+        var pack = net.Call<Sched>(s.Hosts[(int)Dept.Packing], "packing", new PriceReq(s.Epochs[(int)Dept.Packing], d));
+        var dist = net.Call<double>(s.Hosts[(int)Dept.Routing], "routing", new PriceReq(s.Epochs[(int)Dept.Routing], d));
+        await Task.WhenAll(pack, dist);
+        var sc = pack.Result with { Dist = dist.Result };
+        return d with { Sched = sc with { MachFix = [] }, Mach = [.. d.Mach ?? [], .. sc.MachFix] };
+    }
+
+    // ---------------------------------------------------------------- orders: Order Management -> Inventory -> Picking
+    /// Runs on the laptop where the order was typed. The request id makes a retry safe: if a department
+    /// moves in the middle, the same request is sent again and is never booked twice.
+    async Task Submit(Order[] orders, string what)
+    {
+        Ui.Block(what.StartsWith("last unit") ? "RACE FOR THE LAST UNIT" : "NEW ORDERS");
+        var req = new OrderReq($"{me}-{Guid.NewGuid():N}", me, orders, 0);
+        for (int attempt = 1; attempt <= 25; attempt++)
+        {
+            try
+            {
+                var s = state ?? throw new IOException("no plan yet");
+                var r = await net.Call<OrderReply>(s.Hosts[(int)Dept.Orders], "order", req with { Epoch = s.Epochs[(int)Dept.Orders] }, 12000);
+                Ui.Say("CUSTOMER", $"{what}: {r.Accepted} accepted, {r.Rejected} refused. {r.Note}", r.Accepted > 0 ? ConsoleColor.Green : ConsoleColor.Red);
+                return;
+            }
+            catch (Exception e) when (attempt > 1) { Ui.Live("CUSTOMER", $"attempt {attempt}: {e.Message}"); }
+            catch (Exception e) { Ui.Say("CUSTOMER", $"{what}: {e.Message}. Trying again every second", ConsoleColor.DarkYellow); }
+            await Task.Delay(1000);
+        }
+        Ui.Say("CUSTOMER", $"{what}: gave up, outcome unknown", ConsoleColor.Red);
+    }
+
+    async Task<object?> OrderManagement(int from, OrderReq q)
+    {
+        var s = Own(Dept.Orders, q.Epoch);
+        if (q.Orders.Length is 0 or > 500 || q.Orders.Any(o => o.Items.Length is 0 or > 6 || o.Items.Any(i => i < 0 || i >= Rules.Items)))
+            return new OrderReply(0, q.Orders.Length, "Not a valid order");
+        Ui.Block(q.Orders.Any(o => o.Items[0] < Rules.RaceItems) ? "RACE FOR THE LAST UNIT" : "NEW ORDERS");
+        Ui.Say("ORDERS", $"{q.Orders.Length} order(s) from {Who(q.Origin)} are valid, asking Inventory for stock");
+        var ok = await net.Call<Order[]>(s.Hosts[(int)Dept.Inventory], "reserve", q with { Epoch = s.Epochs[(int)Dept.Inventory] });
+        if (ok.Length == 0) return new OrderReply(0, q.Orders.Length, "Out of stock");
+        int v = await net.Call<int>(leader, "plan", q with { Orders = ok }, 8000);
+        return new OrderReply(ok.Length, q.Orders.Length - ok.Length, $"In plan version {v}");
+    }
+
+    readonly object stockLock = new();
+    readonly Dictionary<string, (long at, Order[] orders)> reserved = [];
+
+    void ForgetReserved(IEnumerable<string> done) { lock (stockLock) foreach (var r in done) reserved.Remove(r); }
+
+    static Dictionary<int, int> Units(IEnumerable<Order> orders) =>
+        orders.SelectMany(o => o.Items).GroupBy(i => i).ToDictionary(g => g.Key, g => g.Count());
+
+    /// Only this laptop hands out stock, one request at a time, so two laptops cannot both get the last unit.
+    Order[] Inventory(OrderReq q)
+    {
+        var ok = new List<Order>();
+        lock (stockLock)
+        {
+            var s = Own(Dept.Inventory, q.Epoch);
+            if (s.Done.Contains(q.Req)) return q.Orders;
+            if (reserved.TryGetValue(q.Req, out var had)) return had.orders;
+            foreach (var k in reserved.Where(r => Now - r.Value.at > 15000).Select(r => r.Key).ToList()) reserved.Remove(k);
+            var held = Units(reserved.Values.SelectMany(r => r.orders));
+            foreach (var o in q.Orders)
+            {
+                var need = Units([o]);
+                if (need.Any(n => s.Stock[n.Key] - held.GetValueOrDefault(n.Key) < n.Value)) continue;
+                foreach (var (i, n) in need) held[i] = held.GetValueOrDefault(i) + n;
+                ok.Add(o);
+            }
+            if (ok.Count > 0) reserved[q.Req] = (Now, ok.ToArray());
+        }
+        Ui.Say("INVENTORY", $"{Who(q.Origin)}: stock reserved for {ok.Count} order(s), refused {q.Orders.Length - ok.Count}",
+               ok.Count == q.Orders.Length ? null : ConsoleColor.Yellow);
+        return ok.ToArray();
+    }
+
+    async Task<object?> PlanOrders(OrderReq q)
+    {
+        var t = Stopwatch.StartNew();
+        var after = await Commit(async s =>
+        {
+            if (s.Done.Contains(q.Req))                                      // a retry of something already planned
+                return await Replicate("full", s) ? null : throw new IOException("the order is not yet on a majority of laptops");
+            var units = Units(q.Orders);
+            if (units.Any(u => s.Stock[u.Key] < u.Value)) throw new InvalidOperationException("stock is no longer there");
+            int n = s.Orders.Length;
+            var add = q.Orders.Select((o, i) => o with { Id = n + i, Due = o.Due > 0 ? o.Due : s.Horizon / 4 }).ToArray();
+            var view = s with { Orders = [.. s.Orders, .. add] };
+            var routes = ZoneSearch.Insert(view, s.Routes, s.Absent, add.Select(o => o.Id));
+            return await Price(s, new Delta(term, s.Version, "rush orders", s.Sched) { NewOrders = add, Routes = routes, Stock = units, Req = q.Req });
+        });
+        if (after != null)
+        {
+            Ui.Block(q.Orders.Any(o => o.Items[0] < Rules.RaceItems) ? "RACE FOR THE LAST UNIT" : "NEW ORDERS");
+            Ui.Say("PICKING", $"{q.Orders.Length} order(s) placed in the plan in {t.ElapsedMilliseconds} ms, version {after.Version}: {Ui.Score(after.Sched)}", ConsoleColor.Magenta);
+            searching = true;
+        }
+        return state!.Version;
+    }
+
+    async Task<string> SetAbsent(int count, bool back)
+    {
+        var t = Stopwatch.StartNew(); int[] who = [];
+        var after = await Commit(async s =>
+        {
+            var absent = (bool[])s.Absent.Clone(); var routes = (int[][][])s.Routes.Clone();
+            if (back)
+            {
+                who = Enumerable.Range(0, absent.Length).Where(p => absent[p]).ToArray();
+                if (who.Length == 0) return null;
+            }
+            else
+            {
+                var present = Enumerable.Range(0, absent.Length).Where(p => !absent[p]).ToArray();
+                Random.Shared.Shuffle(present);
+                who = present.Take(Math.Clamp(count, 1, Math.Max(1, present.Length / 2))).ToArray();
+                if (who.Length == present.Length) return null;               // somebody has to stay
+            }
+            var loose = new List<int>();
+            foreach (int p in who)
+            {
+                absent[p] = !back;
+                foreach (var trip in routes[p]) for (int k = 0; k < trip.Length; k += 2) loose.Add(trip[k]);
+                routes[p] = [];
+            }
+            var changed = ZoneSearch.Insert(s, routes, absent, loose);
+            foreach (int p in who) changed.TryAdd(p, []);
+            return await Price(s, new Delta(term, s.Version, "pickers changed", s.Sched) { Absent = absent, Routes = changed });
+        });
+        if (after == null) return "no picker changed";
+        searching = true;
+        var msg = $"{who.Length} picker(s) {(back ? "came back" : "absent")}, plan repaired in {t.ElapsedMilliseconds} ms, version {after.Version}: {Ui.Score(after.Sched)}";
+        Ui.Block(back ? "PICKERS CAME BACK" : "PICKERS ABSENT");
+        Ui.Say("PICKING", msg, ConsoleColor.Magenta);
+        return msg;
+    }
+
+    // ---------------------------------------------------------------- zone worker
+    async Task<object?> OnTask(int from, ZoneTask t)
+    {
+        if (!workerOn) return null;                                          // a stopped worker stays silent
+        await workLock.WaitAsync();
+        try
+        {
+            if (t.Term < latestTerm || (t.Term == latestTerm && t.Round < latestRound)) return null;
+            latestTerm = t.Term; latestRound = t.Round;
+            for (int i = 0; i < 20 && !(state is { } x && x.Term == t.Term && x.Version >= t.Version); i++) await Task.Delay(10);
+            if (state is not { } s || s.Term != t.Term || s.Version < t.Version) return null;
+            var w = Stopwatch.StartNew();
+            // If the plan moved on by a version already, the coordinator would drop changed pickers anyway.
+            if (s.Version != t.Version && t.Pickers.Any(p => s.PickerVer[p] > t.Version))
+            {
+                net.Post(from, "result", new ZoneResult(t.Id, t.Round, []));
+                return null;
+            }
+            var parts = await Task.Factory.StartNew(() => ZoneSearch.RunParallel(s, t.Pickers, t.Threads, t.Ms, (int)t.Id), TaskCreationOptions.LongRunning);
+            if (slowMs > 0) await Task.Delay(slowMs);
+            if (!workerOn) return null;
+            Ui.Live("WORKER", $"round {t.Round}: {t.Pickers.Length} pickers on {parts.Length} thread(s), tried {parts.Sum(p => p.Tried):N0} moves, kept {parts.Sum(p => p.Kept):N0}");
+            net.Post(from, "result", new ZoneResult(t.Id, t.Round, parts));
+        }
+        finally { workLock.Release(); }
+        return null;
+    }
+
+    // ---------------------------------------------------------------- coordinator: planning rounds
+    readonly Channel<(int from, ZoneResult r)> inbox = Channel.CreateUnbounded<(int, ZoneResult)>();
+    readonly ConcurrentDictionary<long, byte> open = new();
+
+    Task<object?> OnResult(int from, ZoneResult r)
+    {
+        if (open.ContainsKey(r.Id)) inbox.Writer.TryWrite((from, r));
+        else
+        {
+            Ui.Block("LATE ANSWER");
+            Ui.Say("PICKING", $"round {r.Round}: the answer of {Who(from)} came too late and was refused", ConsoleColor.Yellow);
+        }
+        return Done(null);
+    }
+
+    async Task Planner()
+    {
+        int quiet = 0;
+        while (true)
+        {
+            if (!IsLeader || !net.Quorum || state is not { } s || s.Term != term) { await Task.Delay(100); continue; }
+            try
+            {
+                if (compareSec > 0) { int sec = compareSec; compareSec = 0; comparing = true; try { await Compare(sec); } finally { comparing = false; } continue; }
+                if (!searching) { quiet = 0; await Task.Delay(100); continue; }
+                double before = s.Sched.Score;
+                await Round(null, 0, cfg.RoundMs);
+                quiet = state!.Sched.Score > before * 0.9995 ? quiet + 1 : 0;
+                if (quiet >= 15)
+                {
+                    searching = false;
+                    Ui.Block("SEARCH FINISHED");
+                    Ui.Say("PICKING", $"the plan has settled: {Ui.Score(state.Sched)}", ConsoleColor.Green);
+                }
+            }
+            catch (Exception e)
+            {
+                runName = "live";
+                Ui.Say("PICKING", $"round {round} dropped: {e.Message}. Plan version {state?.Version} stays valid", ConsoleColor.Yellow);
+                await Task.Delay(300);
+            }
+        }
+    }
+
+    bool CanWork(int id) => net.Alive(id) && beats.TryGetValue(id, out var b) && b.Worker && benchedUntil.GetValueOrDefault(id) < Now;
+
+    async Task Round(int[]? only, int threadsEach, int ms)
+    {
+        var s = state!;
+        var workers = cfg.Nodes.Select(n => n.Id).Where(id => (only == null || only.Contains(id)) && CanWork(id)).ToArray();
+        if (workers.Length == 0) { await Task.Delay(300); return; }
+        int r = Interlocked.Increment(ref round);
+        var sw = Stopwatch.StartNew(); long bytes = Interlocked.Read(ref net.BytesOut);
+        var threadsOf = workers.ToDictionary(id => id, id => threadsEach > 0 ? threadsEach : beats.TryGetValue(id, out var b) ? b.Threads : 1);
+
+        // Shuffle every round so that zone borders move, and give bigger zones to laptops with more threads.
+        var pickers = Enumerable.Range(0, s.Routes.Length).Where(p => !s.Absent[p]).ToArray();
+        Random.Shared.Shuffle(pickers);
+        var tasks = new Dictionary<long, (int node, ZoneTask t, long deadline)>();
+        var results = new List<(int node, ZoneResult r)>();
+        int total = threadsOf.Values.Sum(), given = 0, used = 0;
+        void Give(int node, int[] zone, int time)
+        {
+            var t = new ZoneTask(Interlocked.Increment(ref taskId), r, s.Term, s.Version, zone, threadsOf[node], time);
+            tasks[t.Id] = (node, t, Now + time + 900); open[t.Id] = 0;
+            net.Post(node, "task", t);
+        }
+        foreach (int w in workers)
+        {
+            used += threadsOf[w];
+            int end = (int)((long)pickers.Length * used / total);
+            if (end > given) Give(w, pickers[given..end], ms);
+            given = end;
+        }
+        while (tasks.Count > 0)
+        {
+            using (var tick = new CancellationTokenSource(50))
+                try { await inbox.Reader.WaitToReadAsync(tick.Token); } catch (OperationCanceledException) { }
+            while (inbox.Reader.TryRead(out var m))
+                if (tasks.Remove(m.r.Id)) { open.TryRemove(m.r.Id, out _); results.Add(m); }
+            foreach (var (id, x) in tasks.ToArray())
+            {
+                bool dead = !net.Alive(x.node) || !(beats.TryGetValue(x.node, out var b) && b.Worker);
+                if (!dead && Now < x.deadline) continue;
+                tasks.Remove(id); open.TryRemove(id, out _);
+                benchedUntil[x.node] = Now + 4000;
+                var next = workers.Where(CanWork).OrderBy(n => tasks.Values.Count(v => v.node == n)).ToArray();
+                Ui.Block("ZONE MOVED");
+                Ui.Say("PICKING", $"round {r}: the zone of {Who(x.node)} is unfinished ({(dead ? "worker lost" : "no answer in time")}), " +
+                    (next.Length > 0 ? $"given to {Who(next[0])}" : "nobody left to take it"), ConsoleColor.Red);
+                if (next.Length > 0) Give(next[0], x.t.Pickers, ms / 2);
+            }
+            if (!IsLeader)
+            {
+                foreach (var id in tasks.Keys) open.TryRemove(id, out _);
+                throw new IOException("no longer the coordinator");
+            }
+        }
+        long searchMs = sw.ElapsedMilliseconds;
+        int clashes = 0; string verdict = "unchanged";
+        var after = await Commit(async cur =>
+        {
+            // Optimistic check: if rush orders or absences changed a picker after the snapshot,
+            // the part of the result that used the old routes is dropped, the rest is still good.
+            var good = new List<(int node, SubResult p)>();
+            foreach (var (node, res) in results) foreach (var p in res.Parts)
+                {
+                    if (p.Routes.Count == 0) continue;
+                    if (p.Pickers.Any(k => cur.PickerVer[k] > s.Version || cur.Absent[k])) { clashes++; continue; }
+                    good.Add((node, p));
+                }
+            if (good.Count == 0) return null;
+            Delta Merge(IEnumerable<SubResult> ps) => new(term, cur.Version, "round", cur.Sched)
+            {
+                Routes = ps.SelectMany(p => p.Routes).ToDictionary(k => k.Key, k => k.Value),
+                Mach = ps.SelectMany(p => p.Mach).ToArray()
+            };
+            var all = await Price(cur, Merge(good.Select(g => g.p)));
+            if (all.Sched.Score < cur.Sched.Score) { verdict = "improved"; return all; }
+            foreach (var g in good.GroupBy(g => g.node))                     // together they clash at packing: try one laptop's part
+            {
+                var one = await Price(cur, Merge(g.Select(x => x.p)));
+                if (one.Sched.Score < cur.Sched.Score) { verdict = $"improved by laptop {g.Key} only"; return one; }
+            }
+            verdict = "refused, not better after the packing check";
+            return null;
+        });
+        var now = (after ?? state)!;
+        Ui.Live("PICKING", $"round {r}: merged zones from laptops {string.Join(", ", results.Select(x => x.node).Distinct().Order())}, plan {verdict}" +
+            $" (search {searchMs} ms, merge {sw.ElapsedMilliseconds - searchMs} ms, sent {(Interlocked.Read(ref net.BytesOut) - bytes) / 1024} KB)");
+        if (clashes > 0)
+        {
+            Ui.Block("CONFLICT HANDLED");
+            Ui.Say("PICKING", $"round {r}: the plan changed while workers were searching, {clashes} outdated result(s) dropped", ConsoleColor.Yellow);
+        }
+        Record(r, results.Count, searchMs, sw.ElapsedMilliseconds - searchMs, results.Sum(x => x.r.Parts.Sum(p => p.Tried)), now.Sched);
+    }
+
+    // ---------------------------------------------------------------- comparison: same start, same time, more workers
+    string runName = "live"; readonly Stopwatch runClock = Stopwatch.StartNew(); long runMoves;
+
+    void Record(int r, int zones, long search, long merge, long moves, Sched sc)
+    {
+        runMoves += moves;
+        try
+        {
+            Directory.CreateDirectory("runs");
+            var f = Path.Combine("runs", $"rounds-laptop{me}.csv");
+            if (!File.Exists(f)) File.AppendAllText(f, "run,seconds,round,zones,search_ms,merge_ms,moves,distance,lateness,score\n");
+            File.AppendAllText(f, FormattableString.Invariant($"{runName},{runClock.Elapsed.TotalSeconds:F2},{r},{zones},{search},{merge},{moves},{sc.Dist:F0},{sc.Late:F0},{sc.Score:F0}\n"));
+        }
+        catch (IOException) { }                                              // the file is open in Excel: skip the line
+    }
+
+    async Task Compare(int sec)
+    {
+        var all = cfg.Nodes.Select(n => n.Id).Where(CanWork).ToArray();
+        var runs = new List<(string name, int[] nodes, int thr)> { ("1 laptop 1 thread", [me], 1) };
+        if (threads > 1) runs.Add(($"1 laptop {threads} threads", [me], threads));
+        if (all.Length > 1) runs.Add(($"{all.Length} laptops {all.Sum(i => beats[i].Threads)} threads", all, 0));
+        var rows = new List<(string, Sched, long)>();
+        Sched first = null!; string stamp = DateTime.Now.ToString("HHmmss");
+        foreach (var (name, nodes, thr) in runs)
+        {
+            var start = await Commit(async s =>
+            {
+                var g = Rules.Greedy(s.Orders.Length, s.Absent);
+                return await Price(s, new Delta(term, s.Version, "reset", s.Sched)
+                {
+                    Routes = Enumerable.Range(0, g.Length).ToDictionary(p => p, p => g[p]),
+                    Mach = s.Orders.SelectMany(o => new[] { o.Id, o.Id % s.Machines }).ToArray()
+                });
+            });
+            first = start!.Sched;
+            Ui.Block("COMPARING SPEED");
+            Ui.Say("PICKING", $"{name}: searching for {sec} s from the starting plan ({Ui.Score(first)})", ConsoleColor.Cyan);
+            runName = $"{stamp} {name}"; runMoves = 0; runClock.Restart();
+            while (runClock.Elapsed.TotalSeconds < sec) await Round(nodes, thr, cfg.RoundMs);
+            rows.Add((name, state!.Sched, (long)(runMoves / runClock.Elapsed.TotalSeconds)));
+        }
+        runName = "live"; runClock.Restart();
+        Ui.Table(sec, first, rows);
+    }
+
+    // ---------------------------------------------------------------- commands
+    async Task<object?> LeaderCommand(Command c)
+    {
+        if (!IsLeader) throw new InvalidOperationException("the coordinator has just changed, try again");
+        switch (c.Name)
+        {
+            case "start": searching = true; return "search started";
+            case "stop": searching = false; return "search stopped";
+            case "absent": return await SetAbsent(c.Arg, false);
+            case "present": return await SetAbsent(0, true);
+            case "compare": compareSec = Math.Clamp(c.Arg, 3, 120); return "comparison started, the result appears on the coordinator's screen";
+            case "race":
+                int item = Array.FindIndex(state!.Stock, 0, Rules.RaceItems, q => q == 1);
+                if (item < 0) return "all single-unit items are sold";
+                Ui.Block("RACE FOR THE LAST UNIT");
+                Ui.Say("PICKING", $"every laptop now orders item {item}, and only 1 unit exists", ConsoleColor.Cyan);
+                foreach (var n in cfg.Nodes) if (net.Alive(n.Id)) net.Post(n.Id, "race", item);
+                return $"race for item {item} started";
+            case "handover":
+                if (c.Arg == me || cfg.Nodes.All(n => n.Id != c.Arg) || !net.Alive(c.Arg)) return "that laptop cannot take over";
+                net.Post(c.Arg, "takeover", 0);
+                return $"asked {Who(c.Arg)} to take over";
+            default: return "unknown command";
+        }
+    }
+
+    /// Everything the screen needs, read in one go.
+    public View Look()
+    {
+        var s = state; int lead = leader; bool alone = !net.Quorum && s != null;
+        string Runs(int id) => s == null ? "" : string.Join(", ", Enum.GetValues<Dept>().Where(d => s.Hosts[(int)d] == id));
+        var rows = cfg.Nodes.Select(n =>
+        {
+            bool on = net.Alive(n.Id); beats.TryGetValue(n.Id, out var b);
+            string worker = !on || b == null ? "-" : n.Id == me ? (!workerOn ? "stopped" : slowMs > 0 ? "slow" : "") : b.Worker ? "" : "stopped";
+            if (worker == "") worker = alone ? "waiting" : searching || comparing ? "working" : "ready";
+            return new LaptopRow(n.Id, n.Name, n.Id == me, on, lead == n.Id, worker, Runs(n.Id));
+        }).ToArray();
+        var (text, colour) = alone ? ("FROZEN, no majority", ConsoleColor.Red)
+            : s == null ? ("Waiting for the other laptops...", ConsoleColor.Yellow)
+            : lead == 0 ? ("CHOOSING A COORDINATOR", ConsoleColor.Yellow)
+            : comparing ? ("COMPARING SPEED", ConsoleColor.Cyan)
+            : searching ? ("SEARCHING for a better plan", ConsoleColor.Green) : ("READY, search is not running", ConsoleColor.Gray);
+        var here = s == null ? [] : Enum.GetValues<Dept>().Where(d => s.Hosts[(int)d] == me).Select(Ui.Name).ToArray();
+        return new View(me, Cfg(me).Name, lead, term, alone, text, colour, rows, here, s, workerOn, slowMs > 0, net.Cut);
+    }
+
+    public async Task Run(string line)
+    {
+        var w = line.Trim().ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (w.Length == 0) return;
+        int arg = 0;
+        // Typing over scrolling text can join two commands, such as "rush 10rush 10": refuse it, do not guess.
+        if (w.Length > 2 || (w[0] is "rush" or "absent" or "compare" or "slow" or "handover" && (w.Length != 2 || !int.TryParse(w[1], out arg) || arg < 0)))
+        {
+            Ui.Say("NODE", $"'{line.Trim()}' was not understood, nothing was done. Example: rush 10", ConsoleColor.Yellow);
+            return;
+        }
+        try
+        {
+            switch (w[0])
+            {
+                case "quit": Environment.Exit(0); break;
+                case "status":
+                    Ui.Block("PLAN CHECK");
+                    if (state is { } s)
+                    {
+                        Ui.Say("NODE", $"plan version {s.Version}, {s.Orders.Length:N0} orders, {s.Absent.Count(a => a)} pickers absent: {Ui.Score(s.Sched)}");
+                        bool ok = Rules.Check(s) is null;
+                        Ui.Say("NODE", ok ? "VALID: every order planned once, no cart over 5 orders, no negative stock" : "NOT VALID: " + Rules.Check(s), ok ? ConsoleColor.Green : ConsoleColor.Red);
+                        Ui.Departments(s, Who);
+                    }
+                    Ui.Say("NODE", $"term {term}, coordinator {Who(leader)}, {net.AliveCount} of {cfg.Nodes.Length} laptops online, this laptop sent {net.MsgsOut:N0} messages ({net.BytesOut / 1024:N0} KB)");
+                    break;
+                case "rush":
+                    int h = state?.Horizon ?? 4000, count = Math.Clamp(arg, 1, 200); var r = Random.Shared;
+                    await Submit(Enumerable.Range(0, count).Select(_ => Rules.RandomOrder(r, -1, r.Next(h / 6, h / 3), 5)).ToArray(), $"{count} rush order(s)");
+                    break;
+                case "worker":
+                    workerOn = !(w.Length > 1 && w[1] == "off");
+                    Ui.Block("WORKER CHANGED");
+                    Ui.Say("WORKER", workerOn ? "zone worker running" : "zone worker stopped, the departments here keep running", ConsoleColor.Yellow);
+                    break;
+                case "slow":
+                    slowMs = Math.Clamp(arg, 0, 10000);
+                    Ui.Block("WORKER CHANGED");
+                    Ui.Say("WORKER", slowMs > 0 ? $"answers now come {slowMs / 1000.0:0.#} s late" : "normal speed again", ConsoleColor.Yellow);
+                    break;
+                case "disconnect": net.Cut = true; Ui.Block("LAPTOP LOST"); Ui.Say("NETWORK", "this laptop is now cut off from the others", ConsoleColor.Red); break;
+                case "reconnect": net.Cut = false; Ui.Block("LAPTOPS CONNECTING"); Ui.Say("NETWORK", "this laptop is joining again", ConsoleColor.Green); break;
+                case "start" or "stop" or "absent" or "present" or "compare" or "race" or "handover":
+                    if (leader == 0) throw new IOException("no coordinator at the moment");
+                    bool here = IsLeader;
+                    var answer = await net.Call<string>(leader, "cmd", new Command(w[0], arg), 10000);
+                    if (!here || w[0] is not ("absent" or "present")) Ui.Say("NODE", answer);   // the coordinator has already shown it
+                    break;
+                default: Ui.Say("NODE", $"'{line.Trim()}' is not a command", ConsoleColor.Yellow); break;
+            }
+        }
+        catch (Exception e) { Ui.Say("NODE", e.Message, ConsoleColor.Red); }
+    }
+}

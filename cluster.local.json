@@ -1,0 +1,13 @@
+{
+  // Three nodes on one computer, for rehearsal.
+  "key": "waresync-cs426",
+  "seed": 7,
+  "orders": 3000,
+  "pickers": 60,
+  "roundMs": 700,
+  "nodes": [
+    { "id": 1, "name": "Aimah", "host": "127.0.0.1", "port": 5051, "departments": ["Orders", "Inventory"] },
+    { "id": 2, "name": "Eman", "host": "127.0.0.1", "port": 5052, "departments": ["Picking", "Routing"] },
+    { "id": 3, "name": "Amna", "host": "127.0.0.1", "port": 5053, "departments": ["Packing", "Dispatch"] }
+  ]
+}

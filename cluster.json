@@ -1,0 +1,13 @@
+{
+  // Put the real IP address of each laptop in "host" (run ipconfig). The file must be the same on all three.
+  "key": "waresync-cs426",
+  "seed": 7,
+  "orders": 3000,
+  "pickers": 60,
+  "roundMs": 700,
+  "nodes": [
+    { "id": 1, "name": "Aimah", "host": "192.168.43.11", "port": 5050, "departments": ["Orders", "Inventory"] },
+    { "id": 2, "name": "Eman", "host": "192.168.43.12", "port": 5050, "departments": ["Picking", "Routing"] },
+    { "id": 3, "name": "Amna", "host": "192.168.43.13", "port": 5050, "departments": ["Packing", "Dispatch"] }
+  ]
+}

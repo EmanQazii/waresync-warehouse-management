@@ -1,0 +1,266 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace WareSync;
+
+/// The full-screen view with the numbered menu. It runs on its own thread and only reads data.
+public class Screen(Node node)
+{
+    sealed record Item(string Key, string Label, string Command, string? Ask = null, int Default = 0);
+
+    readonly StringBuilder input = new();
+    Item? asking;                                   // a menu item that still needs a number
+    bool help, quitting;
+    string hint = "";
+
+    [DllImport("kernel32.dll")] static extern nint GetStdHandle(int n);
+    [DllImport("kernel32.dll")] static extern bool GetConsoleMode(nint h, out uint mode);
+    [DllImport("kernel32.dll")] static extern bool SetConsoleMode(nint h, uint mode);
+
+    /// Four columns: search, warehouse events, failures, other.
+    static (string title, Item[] items)[] Menu(View v) =>
+    [
+        ("SEARCH", [
+            new("1", "Start search", "start"),
+            new("2", "Stop search", "stop"),
+            new("3", "Compare speed", "compare", "Seconds for each run", 10)]),
+        ("WAREHOUSE EVENTS", [
+            new("4", "Send rush orders", "rush", "How many rush orders", 20),
+            new("5", "Race for the last unit", "race"),
+            new("6", "Pickers go absent", "absent", "How many pickers", 4),
+            new("7", "Pickers come back", "present")]),
+        ("FAILURES (this laptop)", [
+            v.WorkerOn ? new("8", "Stop the worker", "worker off") : new("8", "Start the worker again", "worker on"),
+            v.Slow ? new("9", "Normal worker speed", "slow 0") : new("9", "Make the worker slow", "slow 3000"),
+            v.Cut ? new("10", "Reconnect", "reconnect") : new("10", "Disconnect", "disconnect"),
+            new("11", "Change coordinator", "handover", "Which laptop takes over", 2)]),
+        ("OTHER", [
+            new("12", "Check the plan", "status"),
+            new("13", "Help", "help"),
+            new("0", "Quit", "quit")])
+    ];
+
+    public void Run()
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        if (OperatingSystem.IsWindows())
+        {
+            var h = GetStdHandle(-11);
+            if (GetConsoleMode(h, out uint m)) SetConsoleMode(h, m | 4);     // colours and cursor codes
+            try
+            {
+                int w = Math.Min(120, Console.LargestWindowWidth), l = Math.Min(40, Console.LargestWindowHeight);
+                if (Console.WindowWidth < w || Console.WindowHeight < l)
+                    Console.SetWindowSize(Math.Max(w, Console.WindowWidth), Math.Max(l, Console.WindowHeight));
+            }
+            catch { }                                                        // not every terminal can be resized
+        }
+        Console.TreatControlCAsInput = true;                                 // Ctrl+C must not end the demo
+        var outp = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false), 1 << 16);
+        outp.Write("\x1b[?1049h"); outp.Flush();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { outp.Write("\x1b[0m\x1b[?1049l\x1b[?25h"); outp.Flush(); } catch { } };
+        long drawn = 0; (int, int) size = default;
+        while (true)
+        {
+            while (Console.KeyAvailable) { Key(Console.ReadKey(true)); Ui.Dirty = true; }
+            long now = Environment.TickCount64;
+            if ((Ui.Dirty && now - drawn > 60) || now - drawn > 400)
+            {
+                Ui.Dirty = false; drawn = now;
+                var s = (Console.WindowWidth, Console.WindowHeight);
+                if (s != size) { outp.Write("\x1b[2J"); size = s; }
+                outp.Write(Frame(node.Look(), s.WindowWidth, s.WindowHeight)); outp.Flush();
+            }
+            Thread.Sleep(20);
+        }
+    }
+
+    // ---------------------------------------------------------------- keyboard
+    void Key(ConsoleKeyInfo k)
+    {
+        if (help) { help = false; return; }
+        hint = "";
+        if (k.Key == ConsoleKey.Escape) { input.Clear(); asking = null; quitting = false; }
+        else if (k.Key == ConsoleKey.Backspace) { if (input.Length > 0) input.Length--; }
+        else if (k.Key == ConsoleKey.Enter) { var t = input.ToString().Trim().ToLowerInvariant(); input.Clear(); Enter(t); }
+        else if (!char.IsControl(k.KeyChar) && input.Length < 40) input.Append(k.KeyChar);
+    }
+
+    void Enter(string t)
+    {
+        if (quitting)
+        {
+            quitting = false;
+            if (t is "y" or "yes") Environment.Exit(0);
+            return;
+        }
+        if (asking is { } a)
+        {
+            int n = a.Default;
+            if (t.Length > 0 && (!int.TryParse(t, out n) || n < 1)) { hint = $"'{t}' is not a number. Type a number, or Esc to cancel."; return; }
+            asking = null;
+            Do($"{a.Command} {n}");
+            return;
+        }
+        if (t.Length == 0) return;
+        var item = Menu(node.Look()).SelectMany(c => c.items).FirstOrDefault(i => i.Key == t);
+        if (item != null && item.Ask != null) asking = item;
+        else if (item != null) Do(item.Command);
+        else if (char.IsDigit(t[0])) hint = $"There is no menu number {t}.";
+        else Do(t);                                                          // typed commands still work
+    }
+
+    void Do(string command)
+    {
+        if (command == "help") help = true;
+        else if (command == "quit") quitting = true;
+        else _ = Task.Run(() => node.Run(command));
+    }
+
+    // ---------------------------------------------------------------- drawing
+    /// Green for good and red for problems. Everything else stays plain.
+    static string C(ConsoleColor c, string s) => c switch
+    {
+        ConsoleColor.Green => $"\x1b[32m{s}\x1b[0m",
+        ConsoleColor.Red => $"\x1b[91m{s}\x1b[0m",
+        _ => s
+    };
+    /// Departments and laptops have their own colours. A laptop has the colour of its two home
+    /// departments, so a department that has moved shows up in a different colour.
+    static string Tint(ConsoleColor c, string s) => c switch
+    {
+        ConsoleColor.Cyan => $"\x1b[96m{s}\x1b[0m",
+        ConsoleColor.Magenta => $"\x1b[38;5;213m{s}\x1b[0m",
+        ConsoleColor.Yellow => $"\x1b[93m{s}\x1b[0m",
+        _ => s
+    };
+    static ConsoleColor LaptopColour(int id) => ((id - 1) % 3) switch { 0 => ConsoleColor.Cyan, 1 => ConsoleColor.Magenta, _ => ConsoleColor.Yellow };
+
+    static readonly Regex names = new(@"laptop (\d)( \(\w+\))|\b(ORDERS|INVENTORY|PICKING|ROUTING|PACKING|DISPATCH|Orders|Inventory|Picking|Routing|Packing|Dispatch)\b");
+
+    /// Writes a text in one colour, with the laptops and departments in it in their own colours.
+    static string Paint(ConsoleColor c, string s)
+    {
+        var b = new StringBuilder(); int at = 0;
+        foreach (Match m in names.Matches(s))
+        {
+            b.Append(C(c, s[at..m.Index]));
+            b.Append(Tint(m.Groups[1].Success ? LaptopColour(int.Parse(m.Groups[1].Value)) : Ui.Colour(m.Value.ToUpperInvariant()), m.Value));
+            at = m.Index + m.Length;
+        }
+        return b.Append(C(c, s[at..])).ToString();
+    }
+
+    static string Fit(string s, int n) => n <= 0 ? "" : s.Length > n ? s[..Math.Max(0, n - 3)] + "..." : s.PadRight(n);
+    static string Rule(string title, int w) => $"--- {title} " + new string('-', Math.Max(0, w - title.Length - 5));
+
+    string Frame(View v, int w, int h)
+    {
+        w = Math.Max(40, w - 1);
+        var (events, latest) = Ui.Snapshot();
+        var top = new List<string>();
+        var bottom = new List<string>();
+
+        string left = $"WareSync - Laptop {v.Me} ({v.Name})" + (v.Alone ? " - CUT OFF" : v.Coordinator == v.Me ? " - COORDINATOR" : "");
+        top.Add(Tint(LaptopColour(v.Me), Fit(left, w - 8)) + $"{DateTime.Now:HH:mm:ss}");
+
+        if (help) top.AddRange(HelpPage(w));
+        else
+        {
+            top.Add(Rule(v.Alone ? "LAPTOPS (last known, this laptop is cut off)" : "LAPTOPS", w));
+            top.Add(C(ConsoleColor.DarkGray, "   " + Fit("Laptop", 22) + Fit("Status", 12) + Fit("Zone worker", 18) + "Departments running there"));
+            foreach (var l in v.Laptops)
+                top.Add("   " + Tint(LaptopColour(l.Id), Fit($"{l.Id} {l.Name}{(l.Me ? " (this one)" : "")}", 22))
+                    + C(l.Online ? ConsoleColor.Green : ConsoleColor.Red, Fit(l.Online ? "online" : "LOST", 12))
+                    + C(l.Worker is "working" ? ConsoleColor.Green : ConsoleColor.Yellow, Fit(l.Worker, 18))
+                    + Paint(ConsoleColor.Gray, Fit(l.Departments + (l.Coordinator ? "  [coordinator]" : ""), w - 55)));
+
+            top.Add(Rule("PLAN", w));
+            if (v.Plan is { } s)
+            {
+                top.Add("   " + C(v.StatusColour, Fit(v.Status, 34)) + C(ConsoleColor.DarkGray, "Plan version ") + Fit($"{s.Version}", 9)
+                    + C(ConsoleColor.DarkGray, "Orders ") + Fit($"{s.Orders.Length:N0}", 9) + C(ConsoleColor.DarkGray, "Pickers ")
+                    + $"{s.Absent.Count(a => !a)}" + (s.Absent.Any(a => a) ? C(ConsoleColor.Yellow, $" ({s.Absent.Count(a => a)} absent)") : ""));
+                top.Add($"   Walking:     {Fit($"{s.Sched.Dist / 1000:F1} km", 12)}(started at {s.Base.Dist / 1000:F1} km)");
+                top.Add($"   Late orders: {Fit($"{s.Sched.LateOrders}", 12)}(started at {s.Base.LateOrders})");
+            }
+            else top.Add("   " + C(v.StatusColour, v.Status));
+
+            top.Add(Rule("WORKING ON THIS LAPTOP", w));
+            foreach (var d in v.Here.Append("WORKER"))
+            {
+                var e = latest.GetValueOrDefault(d);
+                bool fresh = e != null && DateTime.Now - e.At < TimeSpan.FromSeconds(3);
+                top.Add("   " + Tint(Ui.Colour(d), Fit(d, 11)) + C(fresh ? ConsoleColor.White : ConsoleColor.DarkGray, Fit(e?.Text ?? "waiting for work", w - 14)));
+            }
+        }
+
+        var menu = Menu(v); int col = w / 4;
+        bottom.Add(Rule("MENU", w));
+        bottom.Add(string.Concat(menu.Select(m => C(ConsoleColor.DarkGray, Fit(" " + m.title, col)))));
+        for (int r = 0; r < menu.Max(m => m.items.Length); r++)
+            bottom.Add(string.Concat(menu.Select(m => r < m.items.Length
+                ? C(ConsoleColor.Yellow, $" {m.items[r].Key,2}. ") + Fit(m.items[r].Label, col - 5) : new string(' ', col))));
+        string prompt = quitting ? "Close WareSync on this laptop? Type y and press Enter: "
+            : asking != null ? $"{asking.Ask}? Press Enter for {asking.Default}, or type a number: "
+            : "Type a menu number and press Enter: ";
+        bottom.Add(C(ConsoleColor.Red, Fit(" " + hint, w)));
+        string last = " " + C(ConsoleColor.White, prompt) + input;
+
+        int room = h - top.Count - bottom.Count - 1;
+        if (!help && room > 1)
+        {
+            top.Add(Rule("EVENTS (newest at the bottom)", w));
+            var lines = events.TakeLast(room).SelectMany(e => EventLines(e, w)).ToList();
+            top.AddRange(lines.TakeLast(room - 1));
+        }
+        while (top.Count < h - bottom.Count - 1) top.Add("");
+        if (top.Count > h - bottom.Count - 1) top.RemoveRange(Math.Max(1, h - bottom.Count - 1), top.Count - Math.Max(1, h - bottom.Count - 1));
+
+        var f = new StringBuilder("\x1b[?25l\x1b[H");
+        foreach (var l in top.Concat(bottom)) f.Append(l).Append("\x1b[0m\x1b[K\r\n");
+        return f.Append(last).Append("\x1b[0m\x1b[K\x1b[?25h").ToString();
+    }
+
+    static IEnumerable<string> EventLines(Entry e, int w)
+    {
+        if (e.Title) { yield return Fit($" [{e.Text}]", w); yield break; }
+        string t = e.Text; bool first = true; int room = Math.Max(20, w - 23);
+        while (first || t.Length > 0)
+        {
+            int cut = t.Length <= room ? t.Length : t.LastIndexOf(' ', room);
+            if (cut <= 0) cut = Math.Min(room, t.Length);
+            yield return (first ? C(ConsoleColor.DarkGray, $"   {e.At:HH:mm:ss} ") + Tint(Ui.Colour(e.Who), $"{e.Who,-10} ") : new string(' ', 23)) + Paint(e.Colour, t[..cut]);
+            t = t[cut..].TrimStart(); first = false;
+        }
+    }
+
+    static IEnumerable<string> HelpPage(int w)
+    {
+        (string, string)[] rows =
+        [
+            ("THE DEPARTMENTS", ""),
+            ("Orders", "checks every new order"),
+            ("Inventory", "reserves stock, so one unit is never sold twice"),
+            ("Picking", "the coordinator: shares out the work and owns the plan"),
+            ("Routing", "measures the walking distance"),
+            ("Packing", "owns the packing machines and settles clashes"),
+            ("Dispatch", "groups finished orders onto trucks"),
+            ("Zone worker", "improves the routes of its own group of pickers"),
+            ("THE MENU", ""),
+            ("3  Compare speed", "1 thread, then 1 laptop, then all laptops, from the same starting plan"),
+            ("4  Rush orders", "urgent orders travel through all the departments"),
+            ("5  Race", "every laptop orders the same last unit, only one can get it"),
+            ("6  Pickers absent", "their orders move to the other pickers"),
+            ("8  Stop the worker", "its zone goes to another laptop, its departments stay"),
+            ("9  Slow worker", "answers 3 seconds late, so its answer is refused"),
+            ("10 Disconnect", "the departments and the zone move to the other laptops"),
+            ("11 Coordinator", "another laptop takes over planning"),
+            ("", "Every message is also saved in the logs folder."),
+        ];
+        yield return Rule("HELP (press any key to go back)", w);
+        foreach (var (a, b) in rows)
+            yield return b == "" ? C(ConsoleColor.Cyan, " " + a) : "   " + Tint(Ui.Colour(a.ToUpperInvariant()), Fit(a, 20)) + Fit(b, w - 23);
+    }
+}
