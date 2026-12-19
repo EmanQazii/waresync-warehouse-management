@@ -7,7 +7,8 @@ namespace WareSync;
 /// The full-screen view with the numbered menu. It runs on its own thread and only reads data.
 public class Screen(Node node)
 {
-    sealed record Item(string Key, string Label, string Command, string? Ask = null, int Default = 0);
+    /// Owner = the department that may do this. null = it concerns only this laptop.
+    sealed record Item(Dept? Owner, string Key, string Label, string Command, string? Ask = null, int Default = 0);
 
     readonly StringBuilder input = new();
     Item? asking;                                   // a menu item that still needs a number
@@ -19,29 +20,43 @@ public class Screen(Node node)
     [DllImport("kernel32.dll")] static extern bool GetConsoleMode(nint h, out uint mode);
     [DllImport("kernel32.dll")] static extern bool SetConsoleMode(nint h, uint mode);
 
-    /// Four columns: search, warehouse events, failures, other.
-    static (string title, Item[] items)[] Menu(View v) =>
+    static Item[] Items(View v) =>
     [
-        ("SEARCH", [
-            new("1", "Start search", "start"),
-            new("2", "Stop search", "stop"),
-            new("3", "Compare speed", "compare", "Seconds for each run", 10),
-            new("14", "Start again", "reset")]),
-        ("WAREHOUSE EVENTS", [
-            new("4", "Send rush orders", "rush", "How many rush orders", 20),
-            new("5", "Race for the last unit", "race"),
-            new("6", "Pickers go absent", "absent", "How many pickers", 4),
-            new("7", "Pickers come back", "present")]),
-        ("FAILURES (this laptop)", [
-            v.WorkerOn ? new("8", "Stop the worker", "worker off") : new("8", "Start the worker again", "worker on"),
-            v.Slow ? new("9", "Normal worker speed", "slow 0") : new("9", "Make the worker slow", "slow 3000"),
-            v.Cut ? new("10", "Reconnect", "reconnect") : new("10", "Disconnect", "disconnect"),
-            new("11", "Change coordinator", "handover", "Which laptop takes over", 2)]),
-        ("OTHER", [
-            new("12", "Check the plan", "status"),
-            new("13", "Help", "help"),
-            new("0", "Quit", "quit")])
+        new(Dept.Picking, "1", "Start search", "start"),
+        new(Dept.Picking, "2", "Stop search", "stop"),
+        new(Dept.Picking, "3", "Compare speed", "compare", "Seconds for each run", 10),
+        new(Dept.Picking, "14", "Start again", "reset"),
+        new(Dept.Picking, "6", "Pickers go absent", "absent", "How many pickers", 4),
+        new(Dept.Picking, "7", "Pickers come back", "present"),
+        new(Dept.Picking, "11", "Change coordinator", "handover", "Which laptop takes over", 2),
+        new(Dept.Orders, "4", "Send rush orders", "rush", "How many rush orders", 20),
+        new(Dept.Orders, "5", "Race for last unit", "race"),
+        new(Dept.Packing, "15", "Break machines", "break", "How many packing machines break", 4),
+        new(Dept.Packing, "16", "Repair machines", "repair"),
+        new(Dept.Dispatch, "17", "Show trucks", "trucks"),
+        v.WorkerOn ? new(null, "8", "Stop the worker", "worker off") : new(null, "8", "Start the worker", "worker on"),
+        v.Slow ? new(null, "9", "Normal speed", "slow 0") : new(null, "9", "Make worker slow", "slow 3000"),
+        v.Cut ? new(null, "10", "Reconnect", "reconnect") : new(null, "10", "Disconnect", "disconnect"),
+        new(null, "12", "Check the plan", "status"),
+        new(null, "13", "Help", "help"),
+        new(null, "0", "Quit", "quit")
     ];
+
+    static bool Mine(View v, Dept? d) => d == null || (!v.Alone && v.Coordinator != 0 && v.Plan != null && v.Plan.Hosts[(int)d] == v.Me);
+
+    /// The menu shows the departments that run here, so it changes when a department moves.
+    static List<(string title, Item[] items)> Menu(View v)
+    {
+        var mine = Items(v).Where(i => Mine(v, i.Owner)).ToArray();
+        var menu = new List<(string, Item[])>();
+        var picking = mine.Where(i => i.Owner == Dept.Picking).ToArray();
+        if (picking.Length > 0) { menu.Add(("PICKING: SEARCH", picking[..4])); menu.Add(("PICKING: PLAN", picking[4..])); }
+        var other = mine.Where(i => i.Owner is not null and not Dept.Picking).ToArray();
+        if (other.Length > 0) menu.Add((string.Join(", ", other.Select(i => Ui.Name(i.Owner!.Value)).Distinct()), other));
+        var local = mine.Where(i => i.Owner == null).ToArray();
+        menu.Add(("THIS LAPTOP", local[..3])); menu.Add(("OTHER", local[3..]));
+        return menu;
+    }
 
     public void Run()
     {
@@ -108,8 +123,12 @@ public class Screen(Node node)
             return;
         }
         if (t.Length == 0) return;
-        var item = Menu(node.Look()).SelectMany(c => c.items).FirstOrDefault(i => i.Key == t);
-        if (item != null && item.Ask != null) asking = item;
+        var v = node.Look();
+        var item = Items(v).FirstOrDefault(i => i.Key == t);
+        if (item != null && !Mine(v, item.Owner))
+            hint = v.Alone || v.Plan == null || v.Coordinator == 0 ? "The departments are not working at the moment."
+                : $"Only the {Ui.Name(item.Owner!.Value)} department can do this. It runs on laptop {v.Plan.Hosts[(int)item.Owner]}.";
+        else if (item != null && item.Ask != null) asking = item;
         else if (item != null) Do(item.Command);
         else if (char.IsDigit(t[0])) hint = $"There is no menu number {t}.";
         else Do(t);                                                          // typed commands still work
@@ -187,7 +206,8 @@ public class Screen(Node node)
                     + C(ConsoleColor.DarkGray, "Orders ") + Fit($"{s.Orders.Length:N0}", 9) + C(ConsoleColor.DarkGray, "Pickers ")
                     + $"{s.Absent.Count(a => !a)}" + (s.Absent.Any(a => a) ? C(ConsoleColor.Yellow, $" ({s.Absent.Count(a => a)} absent)") : ""));
                 top.Add($"   Walking:     {Fit($"{s.Sched.Dist / 1000:F1} km", 12)}(started at {s.Base.Dist / 1000:F1} km)");
-                top.Add($"   Late orders: {Fit($"{s.Sched.LateOrders}", 12)}(started at {s.Base.LateOrders})");
+                top.Add($"   Late orders: {Fit($"{s.Sched.LateOrders}", 12)}(started at {s.Base.LateOrders})"
+                    + (s.Down.Any(d => d) ? C(ConsoleColor.Red, $"   {s.Down.Count(d => d)} of {s.Machines} packing machines broken") : ""));
                 top.Add("   " + Fit($"Data:        {s.Source}", w - 3));
                 top.Add("   " + Fit($"Saved here:  {v.Saved}", w - 3));
             }
@@ -202,9 +222,9 @@ public class Screen(Node node)
             }
         }
 
-        var menu = Menu(v); int col = w / 4;
+        var menu = Menu(v); int col = w / Math.Max(4, menu.Count);
         bottom.Add(Rule("MENU", w));
-        bottom.Add(string.Concat(menu.Select(m => C(ConsoleColor.DarkGray, Fit(" " + m.title, col)))));
+        bottom.Add(string.Concat(menu.Select(m => Paint(ConsoleColor.Gray, Fit(" " + m.title, col)))));
         for (int r = 0; r < menu.Max(m => m.items.Length); r++)
             bottom.Add(string.Concat(menu.Select(m => r < m.items.Length
                 ? C(ConsoleColor.Yellow, $" {m.items[r].Key,2}. ") + Fit(m.items[r].Label, col - 5) : new string(' ', col))));
@@ -255,20 +275,21 @@ public class Screen(Node node)
             ("Packing", "owns the packing machines and settles clashes"),
             ("Dispatch", "groups finished orders onto trucks"),
             ("Zone worker", "improves the routes of its own group of pickers"),
-            ("THE MENU", ""),
+            ("THE MENU", "shows only what the departments on this laptop can do"),
             ("3  Compare speed", "1 thread, then 1 laptop, then all laptops, from the same starting plan"),
             ("4  Rush orders", "urgent orders travel through all the departments"),
             ("5  Race", "every laptop orders the same last unit, only one can get it"),
             ("6  Pickers absent", "their orders move to the other pickers"),
+            ("15 Break machines", "their orders move to the machines that still work"),
             ("8  Stop the worker", "its zone goes to another laptop, its departments stay"),
             ("9  Slow worker", "answers 3 seconds late, so its answer is refused"),
             ("14 Start again", "the original orders and the simple starting plan, on all laptops"),
             ("10 Disconnect", "the departments and the zone move to the other laptops"),
-            ("11 Coordinator", "another laptop takes over planning"),
+            ("11 Coordinator", "another laptop takes over planning, the search menu goes with it"),
             ("", "Every message is also saved in the logs folder."),
         ];
         yield return Rule("HELP (press any key to go back)", w);
         foreach (var (a, b) in rows)
-            yield return b == "" ? C(ConsoleColor.Cyan, " " + a) : "   " + Tint(Ui.Colour(a.ToUpperInvariant()), Fit(a, 20)) + Fit(b, w - 23);
+            yield return b == "" || a == "THE MENU" ? C(ConsoleColor.Cyan, " " + a + (b == "" ? "" : ": " + b)) : "   " + Tint(Ui.Colour(a.ToUpperInvariant()), Fit(a, 20)) + Fit(b, w - 23);
     }
 }

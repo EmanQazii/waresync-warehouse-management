@@ -11,7 +11,7 @@ public record ZoneResult(long Id, int Round, SubResult[] Parts);
 public record PriceReq(int Epoch, Delta Change);
 public record OrderReq(string Req, int Origin, Order[] Orders, int Epoch);
 public record OrderReply(int Accepted, int Rejected, string Note);
-public record Command(string Name, int Arg);
+public record Command(string Name, int Arg, int[]? Machines = null);
 public record Packed(int Term, int Version);
 
 /// One laptop. It hosts whatever departments the cluster assigns to it, plus a zone worker.
@@ -83,7 +83,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         net.On<OrderReq>("order", OrderManagement);
         net.On<OrderReq>("reserve", (_, q) => Done(Inventory(q)));
         net.On<OrderReq>("plan", async (_, q) => await PlanOrders(q));
-        net.On<Command>("cmd", async (_, c) => await LeaderCommand(c));
+        net.On<Command>("cmd", async (from, c) => await LeaderCommand(from, c));
         net.On<int>("race", (from, item) =>
         {
             _ = Submit([new Order(-1, [item], 0, 5)], $"last unit of item {item}");
@@ -390,7 +390,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
     {
         var p = Proposed(Dept.Packing, q);
         var sc = Rules.Schedule(p, p.Routes, p.Mach, p.Orders);
-        Ui.Live("PACKING", $"checked version {p.Version}: {sc.Conflicts:N0} orders wanted a busy machine, {sc.Moved:N0} moved to a free one, {sc.Conflicts - sc.Moved:N0} wait in line");
+        Ui.Live("PACKING", $"checked version {p.Version}: {sc.Conflicts:N0} orders wanted a busy or broken machine, {sc.Moved:N0} moved to a free one, {sc.Conflicts - sc.Moved:N0} wait in line");
         return sc;
     }
 
@@ -860,9 +860,51 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
     }
 
     // ---------------------------------------------------------------- commands
-    async Task<object?> LeaderCommand(Command c)
+    /// Each command belongs to one department, and only the laptop that runs this department may give it.
+    /// Commands that are not listed concern only the laptop itself.
+    static readonly Dictionary<string, Dept> owners = new()
     {
-        if (!IsLeader) throw new InvalidOperationException("the coordinator has just changed, try again");
+        ["start"] = Dept.Picking, ["stop"] = Dept.Picking, ["compare"] = Dept.Picking, ["reset"] = Dept.Picking,
+        ["absent"] = Dept.Picking, ["present"] = Dept.Picking, ["handover"] = Dept.Picking,
+        ["rush"] = Dept.Orders, ["race"] = Dept.Orders,
+        ["break"] = Dept.Packing, ["repair"] = Dept.Packing,
+        ["trucks"] = Dept.Dispatch
+    };
+
+    static string NotYours(Dept d, string who) => $"only the {Ui.Name(d)} department can do this, and it runs on {who}";
+
+    /// The packing department reports broken or repaired machines. The orders on them move at once.
+    async Task<string> SetMachines(int[] broken, bool repair)
+    {
+        var t = Stopwatch.StartNew(); int[] who = []; int late = 0, orders = 0;
+        var after = await Commit(async s =>
+        {
+            var down = Enumerable.Range(0, s.Machines).Select(s.IsDown).ToArray();
+            who = repair ? Enumerable.Range(0, down.Length).Where(m => down[m]).ToArray()
+                         : broken.Where(m => m >= 0 && m < down.Length && !down[m]).Distinct().Take(Math.Max(0, down.Count(d => !d) - 2)).ToArray();
+            if (who.Length == 0) return null;                                // two machines always keep working
+            foreach (int m in who) down[m] = !repair;
+            late = s.Sched.LateOrders; orders = repair ? 0 : s.Mach.Count(m => who.Contains(m));
+            return await Price(s, new Delta(term, s.Version, "machines changed", s.Sched) { Down = down });
+        });
+        if (after == null) return "no machine changed";
+        string list = string.Join(", ", who.Select(m => m + 1));
+        var msg = $"machine(s) {list} {(repair ? "repaired" : $"broken, {orders:N0} orders moved to other machines")} in {t.ElapsedMilliseconds} ms, version {after.Version}: {Ui.Score(after.Sched)}";
+        Ui.Block(repair ? "MACHINES REPAIRED" : "MACHINES BROKEN");
+        Ui.Say("PICKING", msg, ConsoleColor.Magenta);
+        if (after.Sched.LateOrders > (repair ? 0 : late) && !searching)
+        {
+            searching = true;
+            Ui.Say("PICKING", "there are late orders, so the whole plan is searched again");
+        }
+        return msg;
+    }
+
+    async Task<object?> LeaderCommand(int from, Command c)
+    {
+        if (!IsLeader || state is not { } now) throw new InvalidOperationException("the coordinator has just changed, try again");
+        if (owners.TryGetValue(c.Name, out var dept) && now.Hosts[(int)dept] != from)
+            throw new InvalidOperationException(NotYours(dept, Who(now.Hosts[(int)dept])));
         switch (c.Name)
         {
             case "start": searching = true; return "search started";
@@ -870,6 +912,8 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             case "reset": return await StartAgain();
             case "absent": return await SetAbsent(c.Arg, false);
             case "present": return await SetAbsent(0, true);
+            case "break": return await SetMachines(c.Machines ?? [], false);
+            case "repair": return await SetMachines([], true);
             case "compare": compareSec = Math.Clamp(c.Arg, 3, 120); return "comparison started, the result appears on the coordinator's screen";
             case "race":
                 int item = Array.FindIndex(state!.Stock, 0, Rules.RaceItems, q => q == 1);
@@ -913,13 +957,19 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         if (w.Length == 0) return;
         int arg = 0;
         // Typing over scrolling text can join two commands, such as "rush 10rush 10": refuse it, do not guess.
-        if (w.Length > 2 || (w[0] is "rush" or "absent" or "compare" or "slow" or "handover" && (w.Length != 2 || !int.TryParse(w[1], out arg) || arg < 0)))
+        if (w.Length > 2 || (w[0] is "rush" or "absent" or "compare" or "break" or "slow" or "handover" && (w.Length != 2 || !int.TryParse(w[1], out arg) || arg < 0)))
         {
             Ui.Say("NODE", $"'{line.Trim()}' was not understood, nothing was done. Example: rush 10", ConsoleColor.Yellow);
             return;
         }
         try
         {
+            if (owners.TryGetValue(w[0], out var dept))
+            {
+                if (leader == 0 || state is not { } cur) throw new IOException("no coordinator at the moment");
+                if (!net.Quorum) throw new IOException("this laptop is cut off, so its departments do not work");
+                if (cur.Hosts[(int)dept] != me) throw new InvalidOperationException(NotYours(dept, Who(cur.Hosts[(int)dept])));
+            }
             switch (w[0])
             {
                 case "quit": Environment.Exit(0); break;
@@ -950,8 +1000,23 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
                     break;
                 case "disconnect": net.Cut = true; Ui.Block("LAPTOP LOST"); Ui.Say("NETWORK", "this laptop is now cut off from the others", ConsoleColor.Red); break;
                 case "reconnect": net.Cut = false; Ui.Block("LAPTOPS CONNECTING"); Ui.Say("NETWORK", "this laptop is joining again", ConsoleColor.Green); break;
+                case "trucks":
+                    Ui.Block("TRUCKS");
+                    foreach (var line2 in Records.TruckLines(state!)) Ui.Say("DISPATCH", line2);
+                    break;
+                case "break" or "repair":
+                    int[] pick = [];
+                    if (w[0] == "break")
+                    {
+                        var working = Enumerable.Range(0, state!.Machines).Where(m => !state.IsDown(m)).ToArray();
+                        Random.Shared.Shuffle(working);
+                        pick = working.Take(arg).Order().ToArray();
+                    }
+                    var told = await net.Call<string>(leader, "cmd", new Command(w[0], arg, pick), 10000);
+                    Ui.Block(w[0] == "break" ? "MACHINES BROKEN" : "MACHINES REPAIRED");
+                    Ui.Say("PACKING", told, ConsoleColor.Yellow);
+                    break;
                 case "start" or "stop" or "absent" or "present" or "compare" or "race" or "handover" or "reset":
-                    if (leader == 0) throw new IOException("no coordinator at the moment");
                     bool here = IsLeader;
                     var answer = await net.Call<string>(leader, "cmd", new Command(w[0], arg), 10000);
                     if (!here || w[0] is not ("absent" or "present")) Ui.Say("NODE", answer);   // the coordinator has already shown it

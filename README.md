@@ -80,21 +80,35 @@ The key in `cluster.json` keeps strangers out, but messages are not encrypted: u
 Everything, including each round, is saved in `logs/laptopN.log`. Start with `--plain` for scrolling text instead.
 Ctrl+C does nothing on purpose. Use 0 to quit.
 
+Each laptop sees only the actions of the departments that run on it. When a department moves, its actions move too.
+A command from another laptop is refused, also by the coordinator.
+
+| Department | Actions |
+|---|---|
+| Picking (coordinator) | 1 Start, 2 stop, 3 compare, 14 start again, 6 and 7 pickers absent or back, 11 change coordinator |
+| Orders | 4 Rush orders, 5 race for the last unit |
+| Packing | 15 Break machines, 16 repair machines |
+| Dispatch | 17 Show trucks |
+| Every laptop | 8 and 9 its own worker, 10 disconnect, 12 check the plan, 13 help, 0 quit |
+
+Inventory and Routing have no actions: they answer requests from the other departments.
+
 ## Demonstration
 
 | Step | Menu | On | What it shows |
 |---|---|---|---|
 | 1 | (look at LAPTOPS) | any | Which department runs where |
 | 2 | 3 Compare speed | 2 | One thread, one laptop, all laptops, from the same start |
-| 3 | 1 Start search | any | Zones searched on three laptops, merged each round |
+| 3 | 1 Start search | 2 | Zones searched on three laptops, merged each round |
 | 4 | 4 Send rush orders | 1 | Orders -> Inventory -> Picking -> Packing across laptops |
-| 5 | 5 Race for the last unit | any | Three laptops want the last unit, only one gets it |
-| 6 | 6 Pickers go absent | any | Plan repaired, outdated worker results dropped |
+| 5 | 5 Race for the last unit | 1 | Three laptops want the last unit, only one gets it |
+| 6 | 6 Pickers go absent | 2 | Plan repaired, outdated worker results dropped |
+| 6b | 15 Break machines, 17 Show trucks, 16 Repair | 3 | Packing moves the orders to other machines |
 | 7 | 8 Stop the worker, then 8 again | 3 | Zone moves, departments stay |
 | 8 | 9 Make the worker slow, then 9 again | 1 | Late answer refused |
 | 9 | Wi-Fi off, then on | 3 | Packing and Dispatch move, then return |
-| 10 | Wi-Fi off, then on | 2 | A new coordinator is elected |
-| 11 | 11 Change coordinator, 2 | any | Laptop 2 is the coordinator again |
+| 10 | Wi-Fi off, then on | 2 | A new coordinator is elected and gets the search menu |
+| 11 | 11 Change coordinator, 2 | the new coordinator | Laptop 2 is the coordinator again |
 | 12 | 12 Check the plan | all | Same version everywhere, plan valid |
 
 The search stops when the plan settles. Choose 1 before steps 7 to 10 so that work is in progress.
@@ -127,6 +141,7 @@ steps down when it returns. A laptop that is alone never accepts changes, so two
 | Conflict | Solution |
 |---|---|
 | Two workers change the same picker | Impossible: zones do not share pickers |
+| A packing machine breaks | Its orders move to the other machines, and the plan is searched again if orders become late |
 | Two zones want the same packing machine | Packing decides: priority first, others move to the machine free soonest |
 | Two laptops order the last unit | Inventory is the only writer of stock and reserves one request at a time |
 | The plan changed while a worker searched | Parts that touch changed pickers are dropped |

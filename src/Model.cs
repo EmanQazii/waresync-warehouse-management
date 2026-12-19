@@ -26,6 +26,8 @@ public record State(int Term, int Version, int Horizon, int Machines, int[] Map,
 {
     public Item[] Catalog { get; init; } = [];
     public string Source { get; init; } = "";
+    public bool[] Down { get; init; } = [];        // broken packing machines, empty = none
+    public bool IsDown(int machine) => machine < Down.Length && Down[machine];
     public int First { get; init; }                // orders below this number came with the data, the rest are rush orders
 }
 
@@ -37,6 +39,7 @@ public record Delta(int Term, int Prev, string Why, Sched Sched)
     public Order[]? NewOrders { get; init; }
     public Dictionary<int, int>? Stock { get; init; }
     public bool[]? Absent { get; init; }
+    public bool[]? Down { get; init; }
     public int[]? Hosts { get; init; }
     public int[]? Epochs { get; init; }
     public string? Req { get; init; }
@@ -100,6 +103,7 @@ public static class Rules
     /// PACKING department: the one real machine schedule. Zones propose a machine for each order
     /// without seeing each other, so two zones can ask for the same machine at the same time.
     /// Here the clash is settled: priority first, and the loser moves to whichever machine is free sooner.
+    /// A broken machine is never free, so its orders move in the same way.
     public static Sched Schedule(State s, int[][][] routes, int[] mach, Order[] orders, List<PackJob>? list = null)
     {
         var jobs = new List<(double arrive, int order)>(orders.Length);
@@ -120,9 +124,14 @@ public static class Rules
             return c != 0 ? c : a.order.CompareTo(b.order);
         });
         var free = new double[s.Machines];
+        for (int m = 0; m < free.Length; m++) if (s.IsDown(m)) free[m] = double.PositiveInfinity;
         var waitSum = new double[Buckets]; var waitN = new int[Buckets];
         var load = new int[s.Machines][];
-        for (int m = 0; m < load.Length; m++) load[m] = new int[Buckets];
+        for (int m = 0; m < load.Length; m++)
+        {
+            load[m] = new int[Buckets];
+            if (s.IsDown(m)) Array.Fill(load[m], 1_000_000);                 // zone workers avoid it
+        }
         var fix = new List<int>();
         double late = 0; int lateN = 0, conflicts = 0;
         foreach (var (arrive, o) in jobs)
@@ -174,6 +183,7 @@ public static class Rules
             }
         }
         if (n != s.Orders.Length) return $"{s.Orders.Length - n} orders are missing";
+        if (s.Orders.Any(o => s.IsDown(s.Mach[o.Id]))) return "an order is on a broken packing machine";
         return s.Stock.Any(x => x < 0) ? "negative stock" : null;
     }
 
@@ -204,7 +214,7 @@ public static class Rules
         return s with
         {
             Term = d.Term, Version = v, Orders = orders, Mach = mach, Routes = routes, PickerVer = pv, Stock = stock,
-            Absent = d.Absent ?? s.Absent, Hosts = d.Hosts ?? s.Hosts, Epochs = d.Epochs ?? s.Epochs, Sched = d.Sched,
+            Absent = d.Absent ?? s.Absent, Down = d.Down ?? s.Down, Hosts = d.Hosts ?? s.Hosts, Epochs = d.Epochs ?? s.Epochs, Sched = d.Sched,
             Done = d.Req == null ? s.Done : [.. s.Done, d.Req]
         };
     }

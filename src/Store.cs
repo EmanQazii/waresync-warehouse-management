@@ -244,17 +244,31 @@ public static class Records
 
             case Dept.Dispatch:
                 w.WriteLine("plan_version,truck,leaves,order,packed,due,result");
-                int truck = 0;
-                foreach (var window in Jobs(s).GroupBy(j => s.Orders[j.Order].Due / Rules.TruckWindow).OrderBy(g => g.Key))
-                    foreach (var load in window.OrderBy(j => j.End).ThenBy(j => j.Order).Chunk(Rules.TruckSize))
-                    {
-                        truck++;
-                        double leaves = Math.Max((window.Key + 1) * Rules.TruckWindow, load[^1].End);   // it waits for a late order
-                        foreach (var j in load)
-                            w.WriteLine($"{v},{truck},{T(leaves)},{j.Order},{T(j.End)},{T(s.Orders[j.Order].Due)},{Result(s, j)}");
-                    }
+                foreach (var (truck, leaves, load) in Trucks(s))
+                    foreach (var j in load)
+                        w.WriteLine($"{v},{truck},{T(leaves)},{j.Order},{T(j.End)},{T(s.Orders[j.Order].Due)},{Result(s, j)}");
                 break;
         }
+    }
+
+    /// Orders due in the same 15 minutes, 40 to a truck. A truck waits for its last order.
+    public static IEnumerable<(int truck, double leaves, PackJob[] load)> Trucks(State s)
+    {
+        int truck = 0;
+        foreach (var window in Jobs(s).GroupBy(j => s.Orders[j.Order].Due / Rules.TruckWindow).OrderBy(g => g.Key))
+            foreach (var load in window.OrderBy(j => j.End).ThenBy(j => j.Order).Chunk(Rules.TruckSize))
+                yield return (++truck, Math.Max((window.Key + 1) * Rules.TruckWindow, load[^1].End), load);
+    }
+
+    /// The trucks with late orders, or the first trucks if nothing is late.
+    public static IEnumerable<string> TruckLines(State s)
+    {
+        var all = Trucks(s).Select(t => (t.truck, t.leaves, t.load, late: t.load.Count(j => j.End > s.Orders[j.Order].Due))).ToList();
+        var late = all.Where(t => t.late > 0).OrderByDescending(t => t.late).ToList();
+        yield return $"{all.Count} trucks, {s.Orders.Length:N0} orders, {late.Sum(t => t.late):N0} late" + (late.Count > 0 ? $" on {late.Count} trucks. The worst ones:" : ". The first ones:");
+        foreach (var t in (late.Count > 0 ? late : all).Take(6))
+            yield return $"  truck {t.truck,2} leaves at {T(t.leaves)} with {t.load.Length,2} orders, {t.late,2} late";
+        yield return "the full list is in dispatch.csv";
     }
 
     static string Result(State s, PackJob j) => j.End > s.Orders[j.Order].Due ? "late" : "on time";
