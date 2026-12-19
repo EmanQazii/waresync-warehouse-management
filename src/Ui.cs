@@ -3,7 +3,7 @@ namespace WareSync;
 public record Entry(DateTime At, string Who, string Text, ConsoleColor Colour, bool Title);
 public record LaptopRow(int Id, string Name, bool Me, bool Online, bool Coordinator, string Worker, string Departments);
 public record View(int Me, string Name, int Coordinator, int Term, bool Alone, string Status, ConsoleColor StatusColour,
-                   LaptopRow[] Laptops, string[] Here, State? Plan, bool WorkerOn, bool Slow, bool Cut);
+                   LaptopRow[] Laptops, string[] Here, State? Plan, bool WorkerOn, bool Slow, bool Cut, string Saved);
 
 /// Collects what the program has to say. Say = an event worth keeping. Live = routine progress,
 /// shown only as the latest line of its department. Everything also goes to a log file.

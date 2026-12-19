@@ -11,7 +11,8 @@ public class Screen(Node node)
 
     readonly StringBuilder input = new();
     Item? asking;                                   // a menu item that still needs a number
-    bool help, quitting;
+    bool help;
+    string? confirm;                                // a command that waits for y
     string hint = "";
 
     [DllImport("kernel32.dll")] static extern nint GetStdHandle(int n);
@@ -24,7 +25,8 @@ public class Screen(Node node)
         ("SEARCH", [
             new("1", "Start search", "start"),
             new("2", "Stop search", "stop"),
-            new("3", "Compare speed", "compare", "Seconds for each run", 10)]),
+            new("3", "Compare speed", "compare", "Seconds for each run", 10),
+            new("14", "Start again", "reset")]),
         ("WAREHOUSE EVENTS", [
             new("4", "Send rush orders", "rush", "How many rush orders", 20),
             new("5", "Race for the last unit", "race"),
@@ -81,7 +83,7 @@ public class Screen(Node node)
     {
         if (help) { help = false; return; }
         hint = "";
-        if (k.Key == ConsoleKey.Escape) { input.Clear(); asking = null; quitting = false; }
+        if (k.Key == ConsoleKey.Escape) { input.Clear(); asking = null; confirm = null; }
         else if (k.Key == ConsoleKey.Backspace) { if (input.Length > 0) input.Length--; }
         else if (k.Key == ConsoleKey.Enter) { var t = input.ToString().Trim().ToLowerInvariant(); input.Clear(); Enter(t); }
         else if (!char.IsControl(k.KeyChar) && input.Length < 40) input.Append(k.KeyChar);
@@ -89,10 +91,12 @@ public class Screen(Node node)
 
     void Enter(string t)
     {
-        if (quitting)
+        if (confirm is { } c)
         {
-            quitting = false;
-            if (t is "y" or "yes") Environment.Exit(0);
+            confirm = null;
+            if (t is not ("y" or "yes")) return;
+            if (c == "quit") Environment.Exit(0);
+            _ = Task.Run(() => node.Run(c));
             return;
         }
         if (asking is { } a)
@@ -114,7 +118,7 @@ public class Screen(Node node)
     void Do(string command)
     {
         if (command == "help") help = true;
-        else if (command == "quit") quitting = true;
+        else if (command is "quit" or "reset") confirm = command;
         else _ = Task.Run(() => node.Run(command));
     }
 
@@ -184,6 +188,8 @@ public class Screen(Node node)
                     + $"{s.Absent.Count(a => !a)}" + (s.Absent.Any(a => a) ? C(ConsoleColor.Yellow, $" ({s.Absent.Count(a => a)} absent)") : ""));
                 top.Add($"   Walking:     {Fit($"{s.Sched.Dist / 1000:F1} km", 12)}(started at {s.Base.Dist / 1000:F1} km)");
                 top.Add($"   Late orders: {Fit($"{s.Sched.LateOrders}", 12)}(started at {s.Base.LateOrders})");
+                top.Add("   " + Fit($"Data:        {s.Source}", w - 3));
+                top.Add("   " + Fit($"Saved here:  {v.Saved}", w - 3));
             }
             else top.Add("   " + C(v.StatusColour, v.Status));
 
@@ -202,7 +208,8 @@ public class Screen(Node node)
         for (int r = 0; r < menu.Max(m => m.items.Length); r++)
             bottom.Add(string.Concat(menu.Select(m => r < m.items.Length
                 ? C(ConsoleColor.Yellow, $" {m.items[r].Key,2}. ") + Fit(m.items[r].Label, col - 5) : new string(' ', col))));
-        string prompt = quitting ? "Close WareSync on this laptop? Type y and press Enter: "
+        string prompt = confirm == "quit" ? "Close WareSync on this laptop? Type y and press Enter: "
+            : confirm != null ? "Throw away the plan on all laptops and start again? Type y and press Enter: "
             : asking != null ? $"{asking.Ask}? Press Enter for {asking.Default}, or type a number: "
             : "Type a menu number and press Enter: ";
         bottom.Add(C(ConsoleColor.Red, Fit(" " + hint, w)));
@@ -255,6 +262,7 @@ public class Screen(Node node)
             ("6  Pickers absent", "their orders move to the other pickers"),
             ("8  Stop the worker", "its zone goes to another laptop, its departments stay"),
             ("9  Slow worker", "answers 3 seconds late, so its answer is refused"),
+            ("14 Start again", "the original orders and the simple starting plan, on all laptops"),
             ("10 Disconnect", "the departments and the zone move to the other laptops"),
             ("11 Coordinator", "another laptop takes over planning"),
             ("", "Every message is also saved in the logs folder."),

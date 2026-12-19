@@ -22,11 +22,14 @@ var json = new JsonSerializerOptions { PropertyNameCaseInsensitive = true, ReadC
 json.Converters.Add(new JsonStringEnumConverter());
 var cfg = JsonSerializer.Deserialize<ClusterCfg>(File.ReadAllText(file), json)!;
 if (cfg.Nodes.All(n => n.Id != me)) { Console.WriteLine($"Laptop {me} is not in {file}"); return; }
+Dataset? data;
+try { data = Dataset.Load(cfg.Data); }
+catch (Exception e) { Console.WriteLine($"The files in '{cfg.Data}' cannot be used. {e.Message}"); return; }
 int threads = int.TryParse(Opt("--threads"), out int t) ? Math.Max(1, t) : Math.Max(1, Environment.ProcessorCount - 1);
 
 Ui.Screen = !args.Contains("--plain") && !Console.IsOutputRedirected && !Console.IsInputRedirected;
 Ui.OpenLog(me);
-var node = new Node(cfg, me, threads);
+var node = new Node(cfg, me, threads, data);
 node.Start();
 if (Opt("--script") is { } script)
     foreach (var step in script.Split(';'))

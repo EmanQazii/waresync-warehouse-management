@@ -3,9 +3,12 @@ namespace WareSync;
 public enum Dept { Orders, Inventory, Picking, Routing, Packing, Dispatch }
 
 public record NodeCfg(int Id, string Name, string Host, int Port, Dept[] Departments);
-public record ClusterCfg(string Key, int Seed, int Orders, int Pickers, int RoundMs, NodeCfg[] Nodes);
+public record ClusterCfg(string Key, int Seed, int Orders, int Pickers, int RoundMs, NodeCfg[] Nodes, string? Data = null);
 
-public record Order(int Id, int[] Items, int Due, int Weight);
+/// Ref = the number in the original dataset, 0 if there is none.
+public record Order(int Id, int[] Items, int Due, int Weight, int Ref = 0);
+public record Item(int Ref, string Name, string Group);
+public record PackJob(int Order, int Machine, double Arrive, double Start, double End);
 
 /// Result of a full check of a plan. Wait and Load are the tables workers use to estimate packing.
 public record Sched(double Dist, double Late, int LateOrders, int Conflicts, int Moved,
@@ -19,7 +22,12 @@ public record Sched(double Dist, double Late, int LateOrders, int Conflicts, int
 /// Routes[picker][trip] = [order, shelfMask, order, shelfMask, ...]
 public record State(int Term, int Version, int Horizon, int Machines, int[] Map, Order[] Orders, int[] Stock,
                     int[][][] Routes, int[] Mach, int[] PickerVer, bool[] Absent,
-                    int[] Hosts, int[] Epochs, Sched Sched, Sched Base, string[] Done);
+                    int[] Hosts, int[] Epochs, Sched Sched, Sched Base, string[] Done)
+{
+    public Item[] Catalog { get; init; } = [];
+    public string Source { get; init; } = "";
+    public int First { get; init; }                // orders below this number came with the data, the rest are rush orders
+}
 
 /// One committed change. Only what changed travels over the network.
 public record Delta(int Term, int Prev, string Why, Sched Sched)
@@ -37,7 +45,8 @@ public record Delta(int Term, int Prev, string Why, Sched Sched)
 /// Pure rules of the warehouse: walking distance, times, the packing schedule.
 public static class Rules
 {
-    public const int CartSize = 5, Aisles = 12, AisleLen = 40, AisleGap = 4, Items = 800, RaceItems = 20;
+    public const int CartSize = 5, Aisles = 12, AisleLen = 40, AisleGap = 4, RaceItems = 20, MaxLines = 12;
+    public const int TruckSize = 40, TruckWindow = 900;
     public const int Setup = 60, PickTime = 8, PackTime = 20, Buckets = 48;
     public const double LateCost = 0.05;
 
@@ -91,7 +100,7 @@ public static class Rules
     /// PACKING department: the one real machine schedule. Zones propose a machine for each order
     /// without seeing each other, so two zones can ask for the same machine at the same time.
     /// Here the clash is settled: priority first, and the loser moves to whichever machine is free sooner.
-    public static Sched Schedule(State s, int[][][] routes, int[] mach, Order[] orders)
+    public static Sched Schedule(State s, int[][][] routes, int[] mach, Order[] orders, List<PackJob>? list = null)
     {
         var jobs = new List<(double arrive, int order)>(orders.Length);
         foreach (var r in routes)
@@ -128,6 +137,7 @@ public static class Rules
             }
             double start = Math.Max(arrive, free[m]), end = start + PackTime;
             free[m] = end;
+            list?.Add(new PackJob(o, m, arrive, start, end));
             int b = Bucket(arrive, s.Horizon);
             waitSum[b] += start - arrive; waitN[b]++; load[m][b]++;
             if (end > orders[o].Due) { late += (end - orders[o].Due) * orders[o].Weight; lateN++; }
@@ -137,13 +147,13 @@ public static class Rules
         return new Sched(0, late, lateN, conflicts, fix.Count / 2, wait, load, fix.ToArray());
     }
 
-    /// DISPATCH department: orders due in the same window leave together, 40 to a truck.
+    /// DISPATCH department: orders due in the same 15 minutes leave together, 40 to a truck.
     public static (int trucks, int orders) Shipments(State s)
     {
         var n = new Dictionary<int, int>();
         foreach (var r in s.Routes) foreach (var t in r) for (int k = 0; k < t.Length; k += 2)
-                    n[s.Orders[t[k]].Due / 900] = n.GetValueOrDefault(s.Orders[t[k]].Due / 900) + 1;
-        return (n.Values.Sum(v => (v + 39) / 40), n.Values.Sum());
+                    n[s.Orders[t[k]].Due / TruckWindow] = n.GetValueOrDefault(s.Orders[t[k]].Due / TruckWindow) + 1;
+        return (n.Values.Sum(v => (v + TruckSize - 1) / TruckSize), n.Values.Sum());
     }
 
     /// Feasibility: every order in exactly one cart, no cart over the limit, absent pickers empty.
@@ -199,10 +209,10 @@ public static class Rules
         };
     }
 
-    public static Order RandomOrder(Random r, int id, int due, int weight)
+    public static Order RandomOrder(Random r, int itemCount, int id, int due, int weight)
     {
         var items = new int[r.Next(2, 7)];
-        for (int i = 0; i < items.Length; i++) items[i] = r.Next(RaceItems, Items);
+        for (int i = 0; i < items.Length; i++) items[i] = r.Next(RaceItems, itemCount);
         return new Order(id, items, due, weight);
     }
 
@@ -217,22 +227,47 @@ public static class Rules
         return lists.Select(l => l.ToArray()).ToArray();
     }
 
-    public static State NewWarehouse(ClusterCfg c)
+    /// When a picker comes back from the last trip.
+    public static double Finish(State s, int picker) =>
+        s.Routes[picker].Sum(t => TripTime(TripDist(s.Map, s.Orders, t), Picks(s.Orders, t)));
+
+    /// The starting warehouse: from the CSV files if there are any, otherwise made up from the seed.
+    public static State NewWarehouse(ClusterCfg c, Dataset? data)
     {
+        if (data != null)
+            return Build(data.Map, data.Orders, data.Stock, data.Orders.Max(o => o.Due) * 10 / 11, c.Pickers, data.Items, data.Source);
+        const int Items = 800;
         var r = new Random(c.Seed);
         var map = new int[Items * 4];
         for (int i = 0; i < map.Length; i += 2) { map[i] = r.Next(Aisles); map[i + 1] = r.Next(1, AisleLen); }
         int horizon = (int)((double)c.Orders / c.Pickers / CartSize * 750);
-        int machines = Math.Max(2, (int)Math.Ceiling(c.Orders * (double)PackTime / (horizon * 0.6) * 1.2));
         var orders = new Order[c.Orders];
         for (int o = 0; o < orders.Length; o++)
-            orders[o] = RandomOrder(r, o, r.Next(horizon / 5, horizon * 11 / 10), r.Next(5) == 0 ? 3 : 1);
+            orders[o] = RandomOrder(r, Items, o, r.Next(horizon / 5, horizon * 11 / 10), r.Next(5) == 0 ? 3 : 1);
         var stock = new int[Items];
         for (int i = 0; i < Items; i++) stock[i] = i < RaceItems ? 1 : r.Next(5, 30);  // left after reserving the orders above
-        var absent = new bool[c.Pickers];
+        return Build(map, orders, stock, horizon, c.Pickers,
+                     Enumerable.Range(0, Items).Select(i => new Item(0, $"Item {i}", "")).ToArray(), Generated);
+    }
+
+    public const string Generated = "generated orders";
+
+    /// The same warehouse as on the first start: rush orders gone, their stock back, everybody present.
+    public static State StartAgain(State s)
+    {
+        var stock = (int[])s.Stock.Clone();
+        foreach (var o in s.Orders.Skip(s.First)) foreach (int i in o.Items) stock[i]++;
+        return Build(s.Map, s.Orders[..s.First], stock, s.Horizon, s.Absent.Length, s.Catalog, s.Source);
+    }
+
+    static State Build(int[] map, Order[] orders, int[] stock, int horizon, int pickers, Item[] catalog, string source)
+    {
+        int machines = Math.Max(2, (int)Math.Ceiling(orders.Length * (double)PackTime / (horizon * 0.6) * 1.2));
+        var absent = new bool[pickers];
         var mach = orders.Select(o => o.Id % machines).ToArray();
-        var s = new State(0, 0, horizon, machines, map, orders, stock, Greedy(c.Orders, absent), mach,
-                          new int[c.Pickers], absent, new int[6], new int[6], null!, null!, []);
+        var s = new State(0, 0, horizon, machines, map, orders, stock, Greedy(orders.Length, absent), mach,
+                          new int[pickers], absent, new int[6], new int[6], null!, null!, [])
+        { Catalog = catalog, Source = source, First = orders.Length };
         var sc = Schedule(s, s.Routes, mach, orders) with { Dist = TotalDistance(s, s.Routes) };
         for (int i = 0; i < sc.MachFix.Length; i += 2) mach[sc.MachFix[i]] = sc.MachFix[i + 1];
         return s with { Sched = sc, Base = sc };

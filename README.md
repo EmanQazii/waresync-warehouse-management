@@ -8,8 +8,45 @@ Parallel and distributed order planning for a warehouse. C# (.NET 10), no extern
 | `src/Search.cs` | Zone search on several threads, quick repair |
 | `src/Net.cs` | TCP connections and messages |
 | `src/Node.cs` | Departments, coordinator, rounds, failover |
+| `src/Store.cs` | Reads the data files, saves the plan and the department files |
 | `src/Screen.cs`, `src/Ui.cs` | The screen, the menu, events and log files |
+| `import_instacart.py` | Makes the data files from the Instacart dataset |
 | `plot.py` | Graph of the last `compare` run |
+
+## Data
+
+The warehouse starts from three CSV files in `data`: `items.csv`, `orders.csv` and `order_items.csv`.
+Without that folder the orders are generated from the seed in `cluster.json`. The PLAN section shows which one is used.
+
+1. Sign in to Kaggle, accept the terms and download the zip of `instacart-market-basket-analysis`.
+2. Extract it to `data/instacart` and run `python import_instacart.py data/instacart` (needs `pip install pandas numpy`).
+
+Only the laptop that starts the warehouse needs `data` (normally laptop 2). The others receive it over the network.
+
+| From Instacart | Made up by the import script |
+|---|---|
+| Products of every order, names, categories, order numbers, hour of the order | Shelves, stock, deadlines, priorities |
+
+Only the three CSV files and `source.txt` are used by WareSync. `data/instacart` is not needed on the other laptops.
+The script takes 3,000 whole orders of 2 to 10 products that contain only the 2,000 best sellers.
+**The Instacart terms forbid passing the data on and allow only non-commercial use.** `data` and `saved` are
+in `.gitignore`: keep them out of GitHub. Each member should accept the terms on Kaggle.
+
+## Saved files
+
+Each laptop writes to `saved/laptopN`. `plan.json` is the whole plan, saved within about a second of a change.
+After a restart the newest saved plan is used. Menu 14 returns to the original orders, for example before a demonstration.
+
+| File | Written by the laptop that runs | Contents |
+|---|---|---|
+| `orders.csv` | Orders | Items, deadline, priority, normal or rush |
+| `inventory.csv` | Inventory | Shelves, reserved units, stock left |
+| `picking.csv` | Picking | Every item: picker, trip, order, shelf |
+| `routing.csv` | Routing | Every trip: aisles, distance, start and end |
+| `packing.csv` | Packing | Machine, waiting time, start, end, on time or late |
+| `dispatch.csv` | Dispatch | Truck, leaving time, orders |
+
+When a department moves, its file moves too. Close a file in Excel to let it update.
 
 ## Rehearse on one computer
 
@@ -96,8 +133,13 @@ steps down when it returns. A laptop that is alone never accepts changes, so two
 | A lost answer makes a laptop resend an order | The request id is remembered, so it is booked once |
 | Late result of a replaced worker | Its task id is closed, so it is refused |
 
+**Small changes.** One or two rush orders do not start the full search. The order goes to the cheapest place, then
+only the changed pickers and the helpers who finish earliest (at least 12 pickers) are searched for a few short rounds.
+If more than a quarter of the pickers changed, the whole plan is searched.
+
 ## Limits
 
-- Data is kept in memory. If two laptops are lost together the plan freezes; if all stop, it is gone.
+- If two laptops are lost together the plan freezes. If all stop at the same moment, the last second may be missing.
+- Packing and Routing check the whole plan after every change, also after a small one. This is calculation, not search.
 - `worker off` pauses the zone worker inside the WareSync process. The worker is not a separate program.
 - The plan is simulated: pickers do not move in real time.

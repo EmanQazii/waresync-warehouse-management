@@ -5,6 +5,7 @@
   "orders": 3000,
   "pickers": 60,
   "roundMs": 700,
+  "data": "data",
   "nodes": [
     { "id": 1, "name": "Aimah", "host": "127.0.0.1", "port": 5051, "departments": ["Orders", "Inventory"] },
     { "id": 2, "name": "Eman", "host": "127.0.0.1", "port": 5052, "departments": ["Picking", "Routing"] },
