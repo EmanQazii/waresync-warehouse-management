@@ -3,7 +3,8 @@ namespace WareSync;
 public record Entry(DateTime At, string Who, string Text, ConsoleColor Colour, bool Title);
 public record LaptopRow(int Id, string Name, bool Me, bool Online, bool Coordinator, string Worker, string Departments);
 public record View(int Me, string Name, int Coordinator, int Term, bool Alone, string Status, ConsoleColor StatusColour,
-                   LaptopRow[] Laptops, string[] Here, State? Plan, bool WorkerOn, bool Slow, bool Cut, string Saved, Progress? Progress, Dept[] Home);
+                   LaptopRow[] Laptops, string[] Here, State? Plan, bool WorkerOn, bool Slow, bool Cut, string Saved, Progress? Progress, Dept[] Home,
+                   bool Searching, bool Repairing, bool Comparing);
 
 /// Collects what the program has to say. Say = an event worth keeping. Live = routine progress,
 /// shown only as the latest line of its department. Everything also goes to a log file.
@@ -11,7 +12,7 @@ public record View(int Me, string Name, int Coordinator, int Term, bool Alone, s
 public static class Ui
 {
     static readonly object gate = new();
-    static readonly List<Entry> events = [];
+    static readonly List<Entry> events = [], news = [];
     static readonly Dictionary<string, Entry> latest = [];
     static StreamWriter? log;
     static string block = "";
@@ -81,6 +82,23 @@ public static class Ui
             Write("", $"---- {title} ----", ConsoleColor.White);
         }
         Dirty = true;
+    }
+
+    /// One plain sentence for the simple screen. With once = true it is not repeated within 20 seconds.
+    public static void News(string text, ConsoleColor c = ConsoleColor.Gray, bool once = false)
+    {
+        lock (gate)
+        {
+            if (once && news.Any(e => e.Text == text && DateTime.Now - e.At < TimeSpan.FromSeconds(20))) return;
+            news.Add(new Entry(DateTime.Now, "", text, c, false));
+            if (news.Count > 200) news.RemoveRange(0, 100);
+        }
+        Dirty = true;
+    }
+
+    public static Entry[] LatestNews(int count)
+    {
+        lock (gate) return news.TakeLast(count).ToArray();
     }
 
     public static (Entry[] events, Dictionary<string, Entry> latest) Snapshot()

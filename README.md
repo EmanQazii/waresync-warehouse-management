@@ -11,13 +11,14 @@ Parallel and distributed order planning for a warehouse. C# (.NET 10), no extern
 | `src/Pages.cs` | The result pages of the departments and of saved plans |
 | `src/Store.cs` | Reads the data files, saves the plan and the department files |
 | `src/Screen.cs`, `src/Ui.cs` | The screen, the menu, events and log files |
+| `src/Story.cs` | Tells each event in one plain sentence |
 | `import_instacart.py` | Makes the data files from the Instacart dataset |
 | `plot.py` | Graph of the last `compare` run |
 
 ## Data
 
 The warehouse starts from three CSV files in `data`: `items.csv`, `orders.csv` and `order_items.csv`.
-Without that folder the orders are generated from the seed in `cluster.json`. The PLAN section shows which one is used.
+Without that folder the orders are generated from the seed in `cluster.json`. More > Technical details shows which one is used.
 
 1. Sign in to Kaggle, accept the terms and download the zip of `instacart-market-basket-analysis`.
 2. Extract it to `data/instacart` and run `python import_instacart.py data/instacart` (needs `pip install pandas numpy`).
@@ -73,14 +74,16 @@ The key in `cluster.json` keeps strangers out, but messages are not encrypted: u
 
 ## The screen
 
-| Section | Shows |
+| Line | Shows |
 |---|---|
-| Top bar | This laptop, and whether it is the coordinator or cut off |
-| LAPTOPS | Who is online, worker state, which departments run where |
-| PLAN | Search state, walking and late orders compared with the starting plan |
-| WORKING ON THIS LAPTOP | The latest line of every department here and of the zone worker |
-| EVENTS | Important events, grouped under a title |
-| MENU | Type a number and press Enter. Esc cancels |
+| NOW | What the system is doing, in one sentence, or what to press next |
+| LAPTOPS | WORKING (searching), READY, LOST, and the departments that run on each laptop |
+| WALKING, LATE | First plan -> plan now |
+| SHIFT, ORDERS | The warehouse clock, and how far the orders are |
+| PROBLEMS | Absent pickers and broken machines, only when there are any |
+| WHAT HAPPENED | One plain sentence for each event |
+
+**More > Technical details** shows the rounds, zones, plan version, votes and data sent. Esc goes back.
 
 Everything, including each round, is saved in `logs/laptopN.log`. Start with `--plain` for scrolling text instead.
 Ctrl+C does nothing on purpose. Use 0 to quit.
@@ -88,15 +91,15 @@ Ctrl+C does nothing on purpose. Use 0 to quit.
 Each laptop sees only the actions of the departments that run on it. When a department moves, its actions move too.
 A command from another laptop is refused, also by the coordinator.
 
-Each laptop has its own numbers, starting from 1, and they never change:
+Each laptop has its own numbers, starting from 1, and they never change. The numbers under More also work on the main screen:
 
-| Laptop | Its departments | The laptop itself |
+| Laptop | Main screen | More |
 |---|---|---|
-| 1 | Orders: 1 rush orders, 2 race, 3 order status. Inventory: 4 stock | 5 worker, 6 slow worker, 7 disconnect, 8 saved plans, 9 check, 10 help, 0 quit |
-| 2 | Picking: 1 start search, 2 stop, 3 compare, 4 start again, 5 start or pause the shift, 6 and 7 pickers absent or back, 8 picker trips, 9 change coordinator. Routing: 10 routes | 11 worker, 12 slow worker, 13 disconnect, 14 saved plans, 15 check, 16 help, 0 quit |
-| 3 | Packing: 1 break machines, 2 repair, 3 machines. Dispatch: 4 trucks | 5 worker, 6 slow worker, 7 disconnect, 8 saved plans, 9 check, 10 help, 0 quit |
+| 1 | 1 rush orders, 2 race, 3 order status, 4 stock, 5 More | 6 disconnect, 7 worker, 8 slow worker, 9 technical details, 10 saved plans, 11 check, 12 help |
+| 2 | 1 start search, 2 stop, 3 start or pause the shift, 4 and 5 pickers absent or back, 6 compare, 7 More | 8 start again, 9 picker trips, 10 routes, 11 change coordinator, 12 disconnect, 13 worker, 14 slow worker, 15 technical details, 16 saved plans, 17 check, 18 help |
+| 3 | 1 break machines, 2 repair, 3 machines, 4 trucks, 5 More | 6 disconnect, 7 worker, 8 slow worker, 9 technical details, 10 saved plans, 11 check, 12 help |
 
-If a department moves to another laptop after a failure, its actions appear there with higher numbers.
+0 is Quit. If a department moves to another laptop after a failure, its actions appear there under "Taken over" with higher numbers.
 
 The show pages are tables. Scroll with the arrow keys, PgUp and PgDn, type a number to jump to it, and press Esc to go back.
 
@@ -112,7 +115,7 @@ Every order moves through `waiting > picking > packing > packed > shipped`, and 
 - The clock is part of the plan. If the coordinator is lost, the next one goes on from the same time. Without a majority it stands still.
 - After a restart of all laptops with `--continue` the shift is paused.
 
-The screen shows two numbers. **Plan version** goes up when the work changes: routes, orders, pickers or machines.
+Technical details shows two numbers. **Plan version** goes up when the work changes: routes, orders, pickers or machines.
 **Clock updates** goes up every second while the shift runs.
 
 `compare` needs a plan without started trips: use it before the shift, or after Start again.
@@ -122,22 +125,22 @@ The screen shows two numbers. **Plan version** goes up when the work changes: ro
 | Step | On | Menu | What it shows |
 |---|---|---|---|
 | 1 | any | (look at LAPTOPS) | Which department runs where |
-| 2 | 2 | 3 Compare speed | One thread, one laptop, all laptops, from the same start |
+| 2 | 2 | 6 Compare speed | One thread, one laptop, all laptops, from the same start |
 | 3 | 2 | 1 Start search | Zones searched on three laptops, merged each round |
 | 4 | 1 | 1 Send rush orders | Orders -> Inventory -> Picking -> Packing across laptops |
 | 5 | 1 | 2 Race for last unit | Three laptops want the last unit, only one gets it |
-| 6 | 2 | 6 Pickers go absent | Plan repaired, outdated worker results dropped |
+| 6 | 2 | 4 Pickers go absent, then 5 | Plan repaired, outdated worker results dropped |
 | 7 | 3 | 1 Break machines, 4 Show trucks, 2 Repair | Packing moves the orders to other machines |
-| 8 | 2 | 5 Start the shift | Planning goes on while orders are picked, packed and shipped |
-| 9 | 3 | 5 Stop the worker, then 5 again | Zone moves, departments stay |
-| 10 | 1 | 6 Make worker slow, then 6 again | Late answer refused |
+| 8 | 2 | 3 Start the shift | Planning goes on while orders are picked, packed and shipped |
+| 9 | 3 | 7 Stop the worker, then 7 again | Zone moves, departments stay |
+| 10 | 1 | 8 Make worker slow, then 8 again | Late answer refused |
 | 11 | 3 | Wi-Fi off, then on | Packing and Dispatch move, then return |
 | 12 | 2 | Wi-Fi off, then on | A new coordinator is elected and gets the search menu |
-| 13 | the new coordinator | Change coordinator, 2 | Laptop 2 is the coordinator again |
+| 13 | the new coordinator | 26 Change coordinator, then 2 | Laptop 2 is the coordinator again |
 | 14 | all | Check the plan | Same version everywhere, plan valid |
 
 The search stops when the plan settles. Start it again before steps 9 to 12 so that work is in progress.
-If laptop 2 is the hotspot, use 13 Disconnect for step 12 instead of turning Wi-Fi off.
+If laptop 2 is the hotspot, use 12 Disconnect for step 12 instead of turning Wi-Fi off.
 
 ## How it works
 

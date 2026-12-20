@@ -4,7 +4,7 @@ using System.Threading.Channels;
 
 namespace WareSync;
 
-public record Heartbeat(int Term, bool Leader, int StateTerm, int Version, int Threads, bool Worker, bool Searching, bool Repairing);
+public record Heartbeat(int Term, bool Leader, int StateTerm, int Version, int Threads, bool Worker, bool Searching, bool Repairing, bool Comparing = false);
 public record VoteReq(int Term, int StateTerm, int Version, bool Forced);
 public record ZoneTask(long Id, int Round, int Term, int Version, int[] Pickers, int Threads, int Ms, double Until);
 public record ZoneResult(long Id, int Round, SubResult[] Parts);
@@ -38,9 +38,14 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
     string Who(int id) => cfg.Nodes.FirstOrDefault(n => n.Id == id) is { } n ? $"laptop {id} ({n.Name})" : "nobody";
     int Home(Dept d) => cfg.Nodes.First(n => n.Departments.Contains(d)).Id;
 
+    Story? teller;
+    /// Plain sentences for the simple screen.
+    Story Tell => teller ??= new(Who, net.Alive);
+
     // ---------------------------------------------------------------- start
     public void Start()
     {
+        _ = Tell;
         Ui.Say("NODE", $"{Who(me)} listening on port {Cfg(me).Port} with {threads} search threads");
         Ui.Say("NODE", data != null ? $"data files found: {data.Orders.Length:N0} orders, {data.Items.Length:N0} items ({data.Source})"
                                     : "no data files on this laptop: if it starts the warehouse, orders are generated");
@@ -52,6 +57,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
         net.OnLink = (id, up) =>
         {
             linkedAt[id] = Now;
+            if (up || !net.Cut) Tell.Link(id, up);
             if (up)
             {
                 Ui.Block("LAPTOPS CONNECTING");
@@ -88,6 +94,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
         net.On<Command>("cmd", async (from, c) => await LeaderCommand(from, c));
         net.On<int>("race", (from, item) =>
         {
+            Ui.News($"Every laptop is ordering the last unit of {state?.Catalog.ElementAtOrDefault(item)?.Name ?? $"item {item}"}");
             _ = Submit([new Order(-1, [item], 0, 5)], $"last unit of item {item}");
             return Done(null);
         });
@@ -123,14 +130,16 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
     Task SendBeat()
     {
         var s = state;
-        var hb = new Heartbeat(term, IsLeader, s?.Term ?? 0, s?.Version ?? 0, threads, workerOn, searching, repairing);
+        var hb = new Heartbeat(term, IsLeader, s?.Term ?? 0, s?.Version ?? 0, threads, workerOn, searching, repairing, comparing);
         beats[me] = hb;
+        if (leader != 0 && (net.Quorum || state == null)) Tell.Search(searching, Comparing);
         foreach (var n in cfg.Nodes) if (n.Id != me) net.Post(n.Id, "beat", hb);
         return Task.CompletedTask;
     }
 
     Task<object?> OnBeat(int from, Heartbeat h)
     {
+        if (beats.TryGetValue(from, out var before) && before.Worker != h.Worker) Tell.Worker(from, h.Worker);
         beats[from] = h;
         lock (voteLock)
         {
@@ -248,7 +257,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
             var s = state; int st = s?.Term ?? 0, sv = s?.Version ?? 0;
             bool coordinatorFine = !q.Forced && (IsLeader ? net.Quorum : leader != 0 && leader != from && Now - leaderSeen < 1500);
             bool fresh = q.StateTerm > st || (q.StateTerm == st && q.Version >= sv);
-            if (q.Term <= term || q.Term <= votedTerm || coordinatorFine || !fresh) return Done(false);
+            if (q.Term < term || q.Term <= votedTerm || coordinatorFine || !fresh) return Done(false);
             if (IsLeader) StepDown($"handing over to {Who(from)}");
             term = q.Term; votedTerm = q.Term; leader = 0; leaderSeen = Now;
             store.SaveVote(new Vote(term, votedTerm));                       // on disk before the vote is given
@@ -318,6 +327,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
 
     void AnnounceDepartments(State? old, State s)
     {
+        Tell.Plan(s);
         foreach (var d in Enum.GetValues<Dept>())
         {
             int was = old?.Hosts[(int)d] ?? 0, now = s.Hosts[(int)d];
@@ -510,13 +520,15 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
                 var s = state ?? throw new IOException("no plan yet");
                 var r = await net.Call<OrderReply>(s.Hosts[(int)Dept.Orders], "order", req with { Epoch = s.Epochs[(int)Dept.Orders] }, 12000);
                 Ui.Say("CUSTOMER", $"{what}: {r.Accepted} accepted, {r.Rejected} refused. {r.Note}", r.Accepted > 0 ? ConsoleColor.Green : ConsoleColor.Red);
+                if (r.Rejected > 0 && !what.StartsWith("last unit")) Ui.News($"{r.Rejected} of {orders.Length} rush orders refused: {r.Note.ToLowerInvariant()}", ConsoleColor.Red);
                 return;
             }
             catch (Exception e) when (attempt > 1) { Ui.Live("CUSTOMER", $"attempt {attempt}: {e.Message}"); }
-            catch (Exception e) { Ui.Say("CUSTOMER", $"{what}: {e.Message}. Trying again every second", ConsoleColor.DarkYellow); }
+            catch (Exception e) { Ui.Say("CUSTOMER", $"{what}: {e.Message}. Trying again every second", ConsoleColor.DarkYellow); Ui.News("The order could not be sent yet. Trying again", ConsoleColor.Red); }
             await Task.Delay(1000);
         }
         Ui.Say("CUSTOMER", $"{what}: gave up, outcome unknown", ConsoleColor.Red);
+        Ui.News("The order got no answer. Check the order status", ConsoleColor.Red);
     }
 
     async Task<object?> OrderManagement(int from, OrderReq q)
@@ -687,6 +699,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
         {
             Ui.Block("LATE ANSWER");
             Ui.Say("PICKING", $"round {r.Round}: the answer of {Who(from)} came too late and was refused", ConsoleColor.Yellow);
+            Ui.News($"A late answer from {Who(from)} was refused. The plan is safe", once: true);
         }
         return Done(null);
     }
@@ -781,6 +794,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
                 if (!IsLeader || s.Term != term) throw new IOException("the coordinator has changed");
                 state = n;
             }
+            Tell.Plan(n);
             Ui.Block("STARTED AGAIN");
             Ui.Say("PICKING", $"plan version {n.Plan} from {n.Source}, {n.Orders.Length:N0} orders: {Ui.Score(n.Sched)}", ConsoleColor.Cyan);
             if (!await Replicate("full", n)) throw new IOException("the change is not yet on a majority of laptops");
@@ -837,6 +851,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
                 Ui.Block("ZONE MOVED");
                 Ui.Say("PICKING", $"round {r}: the zone of {Who(x.node)} is unfinished ({(dead ? "worker lost" : "no answer in time")}), " +
                     (next.Length > 0 ? $"given to {Who(next[0])}" : "nobody left to take it"), ConsoleColor.Red);
+                Tell.ZoneMoved(x.node, next.Length > 0 ? next[0] : null, dead);
                 if (next.Length > 0) Give(next[0], x.t.Pickers, ms / 2);
             }
             if (!IsLeader)
@@ -881,6 +896,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
         {
             Ui.Block("CONFLICT HANDLED");
             Ui.Say("PICKING", $"round {r}: the plan changed while workers were searching, {clashes} outdated result(s) dropped", ConsoleColor.Yellow);
+            Ui.News("Conflict solved: search results made with the old plan were thrown away", once: true);
         }
         Record(r, results.Count, searchMs, sw.ElapsedMilliseconds - searchMs, results.Sum(x => x.r.Parts.Sum(p => p.Tried)), now.Sched);
     }
@@ -939,6 +955,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
         }
         runName = "live"; runClock.Restart();
         Ui.Table(sec, first, rows);
+        Story.Compared(rows);
     }
 
     // ---------------------------------------------------------------- commands
@@ -1000,7 +1017,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
             case "repair": return await SetMachines([], true);
             case "shift": return await SetClock(Math.Clamp(c.Arg, 1, 120));
             case "pause": return await SetClock(0);
-            case "compare" when now.Clock > 0: return "the shift has started, and started trips cannot be taken back. Choose Start again first";
+            case "compare" when now.Clock > 0 || now.Speed > 0: return "the shift has started, and started trips cannot be taken back. Choose Start again first";
             case "compare": compareSec = Math.Clamp(c.Arg, 3, 120); return "comparison started, the result appears on the coordinator's screen";
             case "race":
                 int item = Array.FindIndex(state!.Stock, 0, Rules.RaceItems, q => q == 1);
@@ -1011,31 +1028,43 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
                 return $"race for item {item} started";
             case "handover":
                 if (c.Arg == me || cfg.Nodes.All(n => n.Id != c.Arg) || !net.Alive(c.Arg)) return "that laptop cannot take over";
-                net.Post(c.Arg, "takeover", 0);
+                // Nothing new is saved while the other laptop takes over. Otherwise it could be one change behind and lose the vote.
+                await commitLock.WaitAsync();
+                try
+                {
+                    if (!IsLeader) return "that laptop cannot take over, the coordinator has just changed";
+                    await net.Call<bool>(c.Arg, "full", state!, 3000);
+                    net.Post(c.Arg, "takeover", 0);
+                    for (int i = 0; i < 100 && IsLeader; i++) await Task.Delay(20);
+                }
+                finally { commitLock.Release(); }
                 return $"asked {Who(c.Arg)} to take over";
             default: return "unknown command";
         }
     }
 
+    /// The coordinator may compare while this laptop only sees it in the heartbeat.
+    bool Comparing => comparing || (leader is var l && l != me && beats.TryGetValue(l, out var b) && b.Comparing);
+
     /// Everything the screen needs, read in one go.
     public View Look()
     {
-        var s = state; int lead = leader; bool alone = !net.Quorum && s != null;
+        var s = state; int lead = leader; bool alone = !net.Quorum && s != null, compare = Comparing;
         string Runs(int id) => s == null ? "" : string.Join(", ", Enum.GetValues<Dept>().Where(d => s.Hosts[(int)d] == id));
         var rows = cfg.Nodes.Select(n =>
         {
             bool on = net.Alive(n.Id); beats.TryGetValue(n.Id, out var b);
             string worker = !on || b == null ? "-" : n.Id == me ? (!workerOn ? "stopped" : slowMs > 0 ? "slow" : "") : b.Worker ? "" : "stopped";
-            if (worker == "") worker = alone ? "waiting" : searching || comparing || repairing ? "working" : "ready";
+            if (worker == "") worker = alone ? "waiting" : searching || compare || repairing ? "working" : "ready";
             return new LaptopRow(n.Id, n.Name, n.Id == me, on, lead == n.Id, worker, Runs(n.Id));
         }).ToArray();
         var (text, colour) = alone ? ("FROZEN, no majority", ConsoleColor.Red)
             : s == null ? ("Waiting for the other laptops...", ConsoleColor.Yellow)
             : lead == 0 ? ("CHOOSING A COORDINATOR", ConsoleColor.Yellow)
-            : comparing ? ("COMPARING SPEED", ConsoleColor.Cyan)
+            : compare ? ("COMPARING SPEED", ConsoleColor.Cyan)
             : searching ? ("SEARCHING for a better plan", ConsoleColor.Green) : repairing ? ("SMALL SEARCH, changed pickers", ConsoleColor.Green) : ("READY, search is not running", ConsoleColor.Gray);
         var here = s == null ? [] : Enum.GetValues<Dept>().Where(d => s.Hosts[(int)d] == me).Select(Ui.Name).ToArray();
-        return new View(me, Cfg(me).Name, lead, term, alone, text, colour, rows, here, s, workerOn, slowMs > 0, net.Cut, store.Note, s == null ? null : Count(s), Cfg(me).Departments);
+        return new View(me, Cfg(me).Name, lead, term, alone, text, colour, rows, here, s, workerOn, slowMs > 0, net.Cut, store.Note, s == null ? null : Count(s), Cfg(me).Departments, searching, repairing, compare);
     }
 
     public async Task Run(string line)
@@ -1047,6 +1076,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
         if (w.Length > 2 || (w[0] is "rush" or "absent" or "compare" or "break" or "shift" or "slow" or "handover" && (w.Length != 2 || !int.TryParse(w[1], out arg) || arg < 0)))
         {
             Ui.Say("NODE", $"'{line.Trim()}' was not understood, nothing was done. Example: rush 10", ConsoleColor.Yellow);
+            Ui.News($"'{line.Trim()}' was not understood. Nothing was done", ConsoleColor.Red);
             return;
         }
         try
@@ -1079,6 +1109,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
                     break;
                 case "worker":
                     workerOn = !(w.Length > 1 && w[1] == "off");
+                    Tell.Worker(me, workerOn);
                     Ui.Block("WORKER CHANGED");
                     Ui.Say("WORKER", workerOn ? "zone worker running" : "zone worker stopped, the departments here keep running", ConsoleColor.Yellow);
                     break;
@@ -1086,9 +1117,10 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
                     slowMs = Math.Clamp(arg, 0, 10000);
                     Ui.Block("WORKER CHANGED");
                     Ui.Say("WORKER", slowMs > 0 ? $"answers now come {slowMs / 1000.0:0.#} s late" : "normal speed again", ConsoleColor.Yellow);
+                    Ui.News(slowMs > 0 ? $"This laptop now answers {slowMs / 1000.0:0.#} seconds late" : "This laptop works at normal speed again");
                     break;
-                case "disconnect": net.Cut = true; Ui.Block("LAPTOP LOST"); Ui.Say("NETWORK", "this laptop is now cut off from the others", ConsoleColor.Red); break;
-                case "reconnect": net.Cut = false; Ui.Block("LAPTOPS CONNECTING"); Ui.Say("NETWORK", "this laptop is joining again", ConsoleColor.Green); break;
+                case "disconnect": net.Cut = true; Ui.Block("LAPTOP LOST"); Ui.Say("NETWORK", "this laptop is now cut off from the others", ConsoleColor.Red); Ui.News("This laptop is disconnected from the others", ConsoleColor.Red); break;
+                case "reconnect": net.Cut = false; Ui.Block("LAPTOPS CONNECTING"); Ui.Say("NETWORK", "this laptop is joining again", ConsoleColor.Green); Ui.News("This laptop is connecting again"); break;
                 case "trucks":
                     Ui.Block("TRUCKS");
                     foreach (var line2 in Records.TruckLines(state!)) Ui.Say("DISPATCH", line2);
@@ -1104,15 +1136,24 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
                     var told = await net.Call<string>(leader, "cmd", new Command(w[0], arg, pick), 10000);
                     Ui.Block(w[0] == "break" ? "MACHINES BROKEN" : "MACHINES REPAIRED");
                     Ui.Say("PACKING", told, ConsoleColor.Yellow);
+                    Refused(told);
                     break;
                 case "shift" or "pause" or "start" or "stop" or "absent" or "present" or "compare" or "race" or "handover" or "reset":
                     bool here = IsLeader;
                     var answer = await net.Call<string>(leader, "cmd", new Command(w[0], arg), 10000);
                     if (!here || w[0] is not ("absent" or "present")) Ui.Say("NODE", answer);   // the coordinator has already shown it
+                    Refused(answer);
                     break;
-                default: Ui.Say("NODE", $"'{line.Trim()}' is not a command", ConsoleColor.Yellow); break;
+                default: Ui.Say("NODE", $"'{line.Trim()}' is not a command", ConsoleColor.Yellow); Ui.News($"'{line.Trim()}' is not a command", ConsoleColor.Red); break;
             }
         }
-        catch (Exception e) { Ui.Say("NODE", e.Message, ConsoleColor.Red); }
+        catch (Exception e) { Ui.Say("NODE", e.Message, ConsoleColor.Red); Ui.News("Not done: " + e.Message, ConsoleColor.Red); }
+    }
+
+    /// Answers that mean that nothing was done. What was done is told from the new plan.
+    static readonly string[] refusals = ["a comparison is", "every order is shipped", "the clock is already", "no picker", "no machine", "the shift has started", "all single-unit", "that laptop cannot", "unknown"];
+    static void Refused(string answer)
+    {
+        if (refusals.Any(answer.StartsWith)) Ui.News("Not done: " + answer, ConsoleColor.Red);
     }
 }
