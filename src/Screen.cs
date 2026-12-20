@@ -37,35 +37,40 @@ public class Screen(Node node)
     [DllImport("kernel32.dll")] static extern bool GetConsoleMode(nint h, out uint mode);
     [DllImport("kernel32.dll")] static extern bool SetConsoleMode(nint h, uint mode);
 
-    static Item[] Items(View v) =>
-    [
-        new(Dept.Picking, "1", "Start search", "start"),
-        new(Dept.Picking, "2", "Stop search", "stop"),
-        new(Dept.Picking, "3", "Compare speed", "compare", "Seconds for each run", 10),
-        new(Dept.Picking, "14", "Start again", "reset"),
-        new(Dept.Picking, "6", "Pickers go absent", "absent", "How many pickers", 4),
-        new(Dept.Picking, "7", "Pickers come back", "present"),
-        new(Dept.Picking, "11", "Change coordinator", "handover", "Which laptop takes over", 2),
-        v.Plan is { Speed: > 0 } ? new(Dept.Picking, "18", "Pause the shift", "pause")
-            : new(Dept.Picking, "18", v.Plan is { Clock: > 0 } ? "Continue the shift" : "Start the shift", "shift", "Warehouse seconds in one real second", 30),
-        new(Dept.Picking, "23", "Show picker trips", "show 2"),
-        new(Dept.Routing, "24", "Show routes", "show 3"),
-        new(Dept.Orders, "4", "Send rush orders", "rush", "How many rush orders", 20),
-        new(Dept.Orders, "5", "Race for last unit", "race"),
-        new(Dept.Orders, "21", "Show order status", "show 0"),
-        new(Dept.Inventory, "22", "Show stock", "show 1"),
-        new(Dept.Packing, "15", "Break machines", "break", "How many packing machines break", 4),
-        new(Dept.Packing, "16", "Repair machines", "repair"),
-        new(Dept.Packing, "25", "Show machines", "show 4"),
-        new(Dept.Dispatch, "17", "Show trucks", "show 5"),
-        v.WorkerOn ? new(null, "8", "Stop the worker", "worker off") : new(null, "8", "Start the worker", "worker on"),
-        v.Slow ? new(null, "9", "Normal speed", "slow 0") : new(null, "9", "Make worker slow", "slow 3000"),
-        v.Cut ? new(null, "10", "Reconnect", "reconnect") : new(null, "10", "Disconnect", "disconnect"),
-        new(null, "20", "Saved plans", "saved"),
-        new(null, "12", "Check the plan", "check"),
-        new(null, "13", "Help", "help"),
-        new(null, "0", "Quit", "quit")
-    ];
+    /// Every laptop has its own numbers from 1: first its home departments, then the laptop itself, then the
+    /// departments that can move here. A number never changes, so nobody presses something else by mistake.
+    static Item[] Items(View v)
+    {
+        Item[] all =
+        [
+            new(Dept.Orders, "", "Send rush orders", "rush", "How many rush orders", 20),
+            new(Dept.Orders, "", "Race for last unit", "race"),
+            new(Dept.Orders, "", "Show order status", "show 0"),
+            new(Dept.Inventory, "", "Show stock", "show 1"),
+            new(Dept.Picking, "", "Start search", "start"),
+            new(Dept.Picking, "", "Stop search", "stop"),
+            new(Dept.Picking, "", "Compare speed", "compare", "Seconds for each run", 10),
+            new(Dept.Picking, "", "Start again", "reset"),
+            v.Plan is { Speed: > 0 } ? new(Dept.Picking, "", "Pause the shift", "pause")
+                : new(Dept.Picking, "", v.Plan is { Clock: > 0 } ? "Continue the shift" : "Start the shift", "shift", "Warehouse seconds in one real second", 30),
+            new(Dept.Picking, "", "Pickers go absent", "absent", "How many pickers", 4),
+            new(Dept.Picking, "", "Pickers come back", "present"),
+            new(Dept.Picking, "", "Show picker trips", "show 2"),
+            new(Dept.Picking, "", "Change coordinator", "handover", "Which laptop takes over", 2),
+            new(Dept.Routing, "", "Show routes", "show 3"),
+            new(Dept.Packing, "", "Break machines", "break", "How many packing machines break", 4),
+            new(Dept.Packing, "", "Repair machines", "repair"),
+            new(Dept.Packing, "", "Show machines", "show 4"),
+            new(Dept.Dispatch, "", "Show trucks", "show 5"),
+            v.WorkerOn ? new(null, "", "Stop the worker", "worker off") : new(null, "", "Start the worker", "worker on"),
+            v.Slow ? new(null, "", "Normal speed", "slow 0") : new(null, "", "Make worker slow", "slow 3000"),
+            v.Cut ? new(null, "", "Reconnect", "reconnect") : new(null, "", "Disconnect", "disconnect"),
+            new(null, "", "Saved plans", "saved"),
+            new(null, "", "Check the plan", "check"),
+            new(null, "", "Help", "help")
+        ];
+        return [.. all.OrderBy(i => i.Owner == null ? 1 : v.Home.Contains(i.Owner.Value) ? 0 : 2).Select((i, n) => i with { Key = $"{n + 1}" }), new(null, "0", "Quit", "quit")];
+    }
 
     static bool Mine(View v, Dept? d) => d == null || (!v.Alone && v.Coordinator != 0 && v.Plan != null && v.Plan.Hosts[(int)d] == v.Me);
 
@@ -74,13 +79,25 @@ public class Screen(Node node)
     {
         var mine = Items(v).Where(i => Mine(v, i.Owner)).ToArray();
         var menu = new List<(string, Item[])>();
-        var picking = mine.Where(i => i.Owner == Dept.Picking).ToArray();
-        if (picking.Length > 0) { menu.Add(("PICKING: SEARCH", picking[..4])); menu.Add(("PICKING: PLAN", picking[4..])); }
-        var other = mine.Where(i => i.Owner is not null and not Dept.Picking).ToArray();
-        if (other.Length > 0) menu.Add((string.Join(", ", other.Select(i => Ui.Name(i.Owner!.Value)).Distinct()), other));
+        Departments(i => v.Home.Contains(i));
         var local = mine.Where(i => i.Owner == null).ToArray();
         menu.Add(("THIS LAPTOP", local[..3])); menu.Add(("OTHER", local[3..]));
+        Departments(i => !v.Home.Contains(i));
         return menu;
+
+        void Departments(Func<Dept, bool> side)
+        {
+            var here = mine.Where(i => i.Owner is { } d && side(d)).ToArray();
+            var picking = here.Where(i => i.Owner == Dept.Picking).ToArray();
+            if (picking.Length > 0)
+            {
+                menu.Add(("PICKING: SEARCH", picking[..4]));
+                Item[] rest = [.. picking[4..], .. here.Where(i => i.Owner == Dept.Routing)];
+                menu.Add((rest.Any(i => i.Owner == Dept.Routing) ? "PICKING, ROUTING" : "PICKING: PLAN", rest));
+                here = here.Except(picking).Except(rest).ToArray();
+            }
+            if (here.Length > 0) menu.Add((string.Join(", ", here.Select(i => Ui.Name(i.Owner!.Value)).Distinct()), here));
+        }
     }
 
     public void Run()
@@ -273,7 +290,7 @@ public class Screen(Node node)
         top.Add(Tint(LaptopColour(v.Me), Fit(left, w - 8)) + $"{DateTime.Now:HH:mm:ss}");
 
         if (open.Count > 0) return Draw(top, PageLines(open.Peek(), w, h), w, h);
-        if (help) top.AddRange(HelpPage(w));
+        if (help) top.AddRange(HelpPage(v, w));
         else
         {
             top.Add(Rule(v.Alone ? "LAPTOPS (last known, this laptop is cut off)" : "LAPTOPS", w));
@@ -375,7 +392,7 @@ public class Screen(Node node)
         }
     }
 
-    static IEnumerable<string> HelpPage(int w)
+    static IEnumerable<string> HelpPage(View v, int w)
     {
         (string, string)[] rows =
         [
@@ -387,24 +404,35 @@ public class Screen(Node node)
             ("Packing", "owns the packing machines and settles clashes"),
             ("Dispatch", "groups finished orders onto trucks"),
             ("Zone worker", "improves the routes of its own group of pickers"),
-            ("THE MENU", "shows only what the departments on this laptop can do"),
-            ("3  Compare speed", "1 thread, then 1 laptop, then all laptops, from the same starting plan"),
-            ("18 Start the shift", "the clock runs and the orders move. Started trips can no longer be changed"),
-            ("4  Rush orders", "urgent orders travel through all the departments"),
-            ("5  Race", "every laptop orders the same last unit, only one can get it"),
-            ("17, 21 to 25  Show", "a table with the results of a department. It is updated while you look"),
-            ("20 Saved plans", "the plans of earlier runs, with the results of every department"),
-            ("6  Pickers absent", "their orders move to the other pickers"),
-            ("15 Break machines", "their orders move to the machines that still work"),
-            ("8  Stop the worker", "its zone goes to another laptop, its departments stay"),
-            ("9  Slow worker", "answers 3 seconds late, so its answer is refused"),
-            ("14 Start again", "the original orders and the simple starting plan, on all laptops"),
-            ("10 Disconnect", "the departments and the zone move to the other laptops"),
-            ("11 Coordinator", "another laptop takes over planning, the search menu goes with it"),
-            ("", "Every message is also saved in the logs folder."),
+            ("THE MENU OF THIS LAPTOP", ""),
         ];
+        static string About(string command) => command.Split(' ')[0] switch
+        {
+            "start" => "every laptop improves the routes of other pickers, the results are put together",
+            "stop" => "the plan stays as it is now",
+            "compare" => "1 thread, then 1 laptop, then all laptops, from the same starting plan",
+            "reset" => "the original orders and the simple starting plan, on all laptops",
+            "shift" or "pause" => "the clock runs and the orders move. Started trips can no longer be changed",
+            "absent" => "their orders move to the other pickers",
+            "present" => "they get work again",
+            "handover" => "another laptop takes over planning, the search menu goes with it",
+            "rush" => "urgent orders travel through all the departments",
+            "race" => "every laptop orders the same last unit, only one can get it",
+            "break" => "their orders move to the machines that still work",
+            "repair" => "all machines work again",
+            "show" => "a table with the results. It is updated while you look",
+            "worker" => "its zone goes to another laptop, its departments stay",
+            "slow" => "answers 3 seconds late, so its answer is refused",
+            "disconnect" or "reconnect" => "the departments and the zone move to the other laptops",
+            "saved" => "the plans of earlier runs, with the results of every department",
+            "check" => "is every rule of the warehouse kept?",
+            _ => ""
+        };
         yield return Rule("HELP (press any key to go back)", w);
         foreach (var (a, b) in rows)
-            yield return b == "" || a == "THE MENU" ? C(ConsoleColor.Cyan, " " + a + (b == "" ? "" : ": " + b)) : "   " + Tint(Ui.Colour(a.ToUpperInvariant()), Fit(a, 20)) + Fit(b, w - 23);
+            yield return b == "" ? C(ConsoleColor.Cyan, " " + a) : "   " + Tint(Ui.Colour(a.ToUpperInvariant()), Fit(a, 20)) + Fit(b, w - 23);
+        foreach (var i in Items(v).Where(i => Mine(v, i.Owner) && i.Command is not ("help" or "quit")))
+            yield return $"   {i.Key,2}. " + Tint(i.Owner is { } d ? Ui.Colour(Ui.Name(d)) : ConsoleColor.Gray, Fit(i.Label, 20)) + Fit(About(i.Command), w - 27);
+        yield return "   Every message is also saved in the logs folder.";
     }
 }

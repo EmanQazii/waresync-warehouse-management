@@ -38,7 +38,7 @@ in `.gitignore`: keep them out of GitHub. Each member should accept the terms on
 Each laptop writes to `saved/laptopN`. `plan.json` is the whole plan, saved within about a second of a change.
 
 Every start is a new run with the original orders. The plan of the run before goes to `saved/laptopN/history/<date and time>`,
-together with the files of all six departments. Menu 14 does the same without closing the program. Menu 20 opens these plans.
+together with the files of all six departments. **Start again** does the same without closing the program. **Saved plans** opens them.
 To go on with the last plan instead, for example after a power cut, start all laptops with `--continue`.
 A single laptop that restarts gets the running plan from the others.
 
@@ -88,21 +88,21 @@ Ctrl+C does nothing on purpose. Use 0 to quit.
 Each laptop sees only the actions of the departments that run on it. When a department moves, its actions move too.
 A command from another laptop is refused, also by the coordinator.
 
-| Department | Actions |
-|---|---|
-| Picking (coordinator) | 1 Start, 2 stop, 3 compare, 14 start again, 6 and 7 pickers absent or back, 11 change coordinator, 18 start or pause the shift, 23 show picker trips |
-| Orders | 4 Rush orders, 5 race for the last unit, 21 show order status |
-| Inventory | 22 Show stock |
-| Routing | 24 Show routes |
-| Packing | 15 Break machines, 16 repair machines, 25 show machines |
-| Dispatch | 17 Show trucks |
-| Every laptop | 8 and 9 its own worker, 10 disconnect, 20 saved plans, 12 check the plan, 13 help, 0 quit |
+Each laptop has its own numbers, starting from 1, and they never change:
+
+| Laptop | Its departments | The laptop itself |
+|---|---|---|
+| 1 | Orders: 1 rush orders, 2 race, 3 order status. Inventory: 4 stock | 5 worker, 6 slow worker, 7 disconnect, 8 saved plans, 9 check, 10 help, 0 quit |
+| 2 | Picking: 1 start search, 2 stop, 3 compare, 4 start again, 5 start or pause the shift, 6 and 7 pickers absent or back, 8 picker trips, 9 change coordinator. Routing: 10 routes | 11 worker, 12 slow worker, 13 disconnect, 14 saved plans, 15 check, 16 help, 0 quit |
+| 3 | Packing: 1 break machines, 2 repair, 3 machines. Dispatch: 4 trucks | 5 worker, 6 slow worker, 7 disconnect, 8 saved plans, 9 check, 10 help, 0 quit |
+
+If a department moves to another laptop after a failure, its actions appear there with higher numbers.
 
 The show pages are tables. Scroll with the arrow keys, PgUp and PgDn, type a number to jump to it, and press Esc to go back.
 
 ## The shift
 
-Menu 18 starts the warehouse clock. At the default speed, 30 warehouse seconds pass in one real second.
+**Start the shift** starts the warehouse clock, and also the search. At the default speed, 30 warehouse seconds pass in one real second.
 Every order moves through `waiting > picking > packing > packed > shipped`, and the search goes on improving the rest.
 
 - A trip that has started is fixed, and so is an order whose packing has started. The coordinator rejects any change to them.
@@ -115,29 +115,29 @@ Every order moves through `waiting > picking > packing > packed > shipped`, and 
 The screen shows two numbers. **Plan version** goes up when the work changes: routes, orders, pickers or machines.
 **Clock updates** goes up every second while the shift runs.
 
-`compare` needs a plan without started trips: use it before the shift, or after 14 Start again.
+`compare` needs a plan without started trips: use it before the shift, or after Start again.
 
 ## Demonstration
 
-| Step | Menu | On | What it shows |
+| Step | On | Menu | What it shows |
 |---|---|---|---|
-| 1 | (look at LAPTOPS) | any | Which department runs where |
-| 2 | 3 Compare speed | 2 | One thread, one laptop, all laptops, from the same start |
-| 3 | 1 Start search | 2 | Zones searched on three laptops, merged each round |
-| 4 | 4 Send rush orders | 1 | Orders -> Inventory -> Picking -> Packing across laptops |
-| 5 | 5 Race for the last unit | 1 | Three laptops want the last unit, only one gets it |
-| 6 | 6 Pickers go absent | 2 | Plan repaired, outdated worker results dropped |
-| 6b | 15 Break machines, 17 Show trucks, 16 Repair | 3 | Packing moves the orders to other machines |
-| 6c | 18 Start the shift | 2 | Planning goes on while orders are picked, packed and shipped |
-| 7 | 8 Stop the worker, then 8 again | 3 | Zone moves, departments stay |
-| 8 | 9 Make the worker slow, then 9 again | 1 | Late answer refused |
-| 9 | Wi-Fi off, then on | 3 | Packing and Dispatch move, then return |
-| 10 | Wi-Fi off, then on | 2 | A new coordinator is elected and gets the search menu |
-| 11 | 11 Change coordinator, 2 | the new coordinator | Laptop 2 is the coordinator again |
-| 12 | 12 Check the plan | all | Same version everywhere, plan valid |
+| 1 | any | (look at LAPTOPS) | Which department runs where |
+| 2 | 2 | 3 Compare speed | One thread, one laptop, all laptops, from the same start |
+| 3 | 2 | 1 Start search | Zones searched on three laptops, merged each round |
+| 4 | 1 | 1 Send rush orders | Orders -> Inventory -> Picking -> Packing across laptops |
+| 5 | 1 | 2 Race for last unit | Three laptops want the last unit, only one gets it |
+| 6 | 2 | 6 Pickers go absent | Plan repaired, outdated worker results dropped |
+| 7 | 3 | 1 Break machines, 4 Show trucks, 2 Repair | Packing moves the orders to other machines |
+| 8 | 2 | 5 Start the shift | Planning goes on while orders are picked, packed and shipped |
+| 9 | 3 | 5 Stop the worker, then 5 again | Zone moves, departments stay |
+| 10 | 1 | 6 Make worker slow, then 6 again | Late answer refused |
+| 11 | 3 | Wi-Fi off, then on | Packing and Dispatch move, then return |
+| 12 | 2 | Wi-Fi off, then on | A new coordinator is elected and gets the search menu |
+| 13 | the new coordinator | Change coordinator, 2 | Laptop 2 is the coordinator again |
+| 14 | all | Check the plan | Same version everywhere, plan valid |
 
-The search stops when the plan settles. Choose 1 before steps 7 to 10 so that work is in progress.
-If laptop 2 is the hotspot, use menu 10 for step 10 instead of turning Wi-Fi off.
+The search stops when the plan settles. Start it again before steps 9 to 12 so that work is in progress.
+If laptop 2 is the hotspot, use 13 Disconnect for step 12 instead of turning Wi-Fi off.
 
 ## How it works
 

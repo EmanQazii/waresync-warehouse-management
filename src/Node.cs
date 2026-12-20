@@ -1035,7 +1035,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
             : comparing ? ("COMPARING SPEED", ConsoleColor.Cyan)
             : searching ? ("SEARCHING for a better plan", ConsoleColor.Green) : repairing ? ("SMALL SEARCH, changed pickers", ConsoleColor.Green) : ("READY, search is not running", ConsoleColor.Gray);
         var here = s == null ? [] : Enum.GetValues<Dept>().Where(d => s.Hosts[(int)d] == me).Select(Ui.Name).ToArray();
-        return new View(me, Cfg(me).Name, lead, term, alone, text, colour, rows, here, s, workerOn, slowMs > 0, net.Cut, store.Note, s == null ? null : Count(s));
+        return new View(me, Cfg(me).Name, lead, term, alone, text, colour, rows, here, s, workerOn, slowMs > 0, net.Cut, store.Note, s == null ? null : Count(s), Cfg(me).Departments);
     }
 
     public async Task Run(string line)
