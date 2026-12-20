@@ -86,7 +86,7 @@ public record Dataset(int[] Map, int[] Stock, Item[] Items, Order[] Orders, stri
 
 public record Vote(int Term, int Voted);
 
-/// Files of one laptop in saved\laptopN: plan.json (the whole plan, read again after a restart),
+/// Files of one laptop in saved\laptopN: plan.json (the whole plan of this run), history (earlier runs),
 /// vote.json (so a restarted laptop cannot vote twice) and one CSV for each department running here.
 public class Store(int me)
 {
@@ -110,6 +110,50 @@ public class Store(int me)
             catch (Exception e) when (attempt < 5 && (e is IOException or UnauthorizedAccessException)) { Thread.Sleep(40); }
     }
 
+    static bool WorthKeeping(State s) => s.Clock > 0 || s.Orders.Length > s.First || s.Sched.Score != s.Base.Score || s.Absent.Contains(true) || s.Down.Contains(true);
+    const string FolderFormat = "yyyy-MM-dd_HH-mm-ss";
+
+    /// Keeps the plan of the run before, with the files of all departments, in history\<date and time>.
+    void Archive(State old)
+    {
+        var last = File.Exists(At("plan.json")) ? File.GetLastWriteTime(At("plan.json")) : DateTime.Now;
+        while (Directory.Exists(At($"history/{last.ToString(FolderFormat, CultureInfo.InvariantCulture)}"))) last = last.AddSeconds(1);
+        string folder = $"history/{last.ToString(FolderFormat, CultureInfo.InvariantCulture)}", part = "history/unfinished";
+        if (Directory.Exists(At(part))) Directory.Delete(At(part), true);
+        Directory.CreateDirectory(At(part));
+        using (var f = File.Create(At(part + "/plan.json"))) JsonSerializer.Serialize(f, old);
+        foreach (var d in Enum.GetValues<Dept>())
+            using (var w = new StreamWriter(At($"{part}/{d.ToString().ToLowerInvariant()}.csv"), false, new UTF8Encoding(true))) Records.Write(d, old, w);
+        Directory.Move(At(part), At(folder));
+        Ui.Say("NODE", $"the plan of the run before is kept under Saved plans ({last:dd MMM HH:mm})");
+    }
+
+    /// The saved plans, the newest first. One that cannot be read is left out.
+    public List<(DateTime at, State plan)> History(int most = 30)
+    {
+        var list = new List<(DateTime, State)>();
+        if (!Directory.Exists(At("history"))) return list;
+        foreach (var dir in Directory.GetDirectories(At("history")).OrderDescending())
+        {
+            if (list.Count == most) break;
+            if (!DateTime.TryParseExact(Path.GetFileName(dir), FolderFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var at)) continue;
+            try { if (Read(Path.Combine(dir, "plan.json")) is { } s) list.Add((at, s)); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException) { }
+        }
+        return list;
+    }
+
+    static State? Read(string file)
+    {
+        if (!File.Exists(file)) return null;
+        var s = JsonSerializer.Deserialize<State>(File.ReadAllBytes(file))!;
+        if (s.Begun.Length == 0)                                             // saved before there was a clock
+            s = s with { Begun = s.Routes.Select(_ => Array.Empty<int>()).ToArray(), PackAt = s.Orders.Select(_ => -1).ToArray() };
+        if (s is { Ticks: 0, Plan: 1, Version: > 1 }) s = s with { Plan = s.Version };   // saved before the two were counted apart
+        if (s.Catalog.Length != s.Stock.Length || Rules.Check(s) != null) throw new InvalidDataException("not a valid plan");
+        return s;
+    }
+
     public (State? plan, Vote vote) Load()
     {
         State? s = null; var v = new Vote(0, 0);
@@ -117,11 +161,7 @@ public class Store(int me)
         catch (Exception e) { Ui.Say("NODE", $"vote.json could not be read: {e.Message}", ConsoleColor.Yellow); }
         try
         {
-            if (File.Exists(At("plan.json"))) s = JsonSerializer.Deserialize<State>(File.ReadAllBytes(At("plan.json")));
-            if (s != null && s.Begun.Length == 0)                            // saved before there was a clock
-                s = s with { Begun = s.Routes.Select(_ => Array.Empty<int>()).ToArray(), PackAt = s.Orders.Select(_ => -1).ToArray() };
-            if (s is { Ticks: 0, Plan: 1, Version: > 1 }) s = s with { Plan = s.Version };   // saved before the two were counted apart
-            if (s != null && (s.Catalog.Length != s.Stock.Length || Rules.Check(s) != null)) throw new InvalidDataException("not a valid plan");
+            s = Read(At("plan.json"));
         }
         catch (Exception e)
         {
@@ -130,7 +170,6 @@ public class Store(int me)
             Ui.Say("NODE", $"the saved plan could not be used ({e.Message}), a copy is kept as plan-unreadable.json", ConsoleColor.Red);
         }
         saved = s;
-        if (s != null) Note = $"plan version {s.Plan}, clock {Records.T(s.Clock)}, in {Folder}";
         return (s, v);
     }
 
@@ -147,6 +186,7 @@ public class Store(int me)
             if (s == null || ReferenceEquals(s, saved)) return;
             try
             {
+                if (saved != null && saved.Run != s.Run && WorthKeeping(saved)) Archive(saved);
                 Write("plan.json", f => JsonSerializer.Serialize(f, s));
                 saved = s; trouble = null; failed = 0;
                 Note = $"plan version {s.Plan}, clock {Records.T(s.Clock)}, in {Folder}";
@@ -199,7 +239,7 @@ public static class Records
     public static string T(double s) => TimeSpan.FromSeconds(Math.Round(s)).ToString(@"hh\:mm\:ss");
     static string Q(string s) => s.AsSpan().IndexOfAny(",\"\n") >= 0 ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
     static string Ref(int n) => n > 0 ? $"{n}" : "";
-    static string Shelf(State s, int item, int second) => $"A{s.Map[item * 4 + second * 2] + 1:00}-{s.Map[item * 4 + second * 2 + 1]:00}";
+    public static string Shelf(State s, int item, int second) => $"A{s.Map[item * 4 + second * 2] + 1:00}-{s.Map[item * 4 + second * 2 + 1]:00}";
 
     public static void Write(Dept d, State s, TextWriter w)
     {
@@ -236,13 +276,7 @@ public static class Records
                 w.WriteLine("plan_version,clock,picker,trip,aisles_in_order,orders,items,walking_m,leaves,returns,status");
                 foreach (var (p, t, trip, dist, start, end) in Trips(s))
                 {
-                    var aisles = new SortedSet<int>();
-                    for (int k = 0; k < trip.Length; k += 2)
-                    {
-                        var items = s.Orders[trip[k]].Items;
-                        for (int i = 0; i < items.Length; i++) aisles.Add(s.Map[items[i] * 4 + ((trip[k + 1] >> i) & 1) * 2] + 1);
-                    }
-                    w.WriteLine($"{v},{p},{t},{string.Join(" ", aisles)},{trip.Length / 2},{Rules.Picks(s.Orders, trip)},{dist:0},{T(start)},{T(end)},{(t > s.Begun[p - 1].Length ? "planned" : end <= s.Clock ? "finished" : "walking")}");
+                    w.WriteLine($"{v},{p},{t},{string.Join(" ", AislesOf(s, trip))},{trip.Length / 2},{Rules.Picks(s.Orders, trip)},{dist:0},{T(start)},{T(end)},{(t > s.Begun[p - 1].Length ? "planned" : end <= s.Clock ? "finished" : "walking")}");
                 }
                 break;
 
@@ -261,7 +295,18 @@ public static class Records
         }
     }
 
-    static bool Gone(State s, double leaves) => s.Clock > 0 && leaves <= s.Clock;
+    public static bool Gone(State s, double leaves) => s.Clock > 0 && leaves <= s.Clock;
+
+    public static SortedSet<int> AislesOf(State s, int[] trip)
+    {
+        var aisles = new SortedSet<int>();
+        for (int k = 0; k < trip.Length; k += 2)
+        {
+            var items = s.Orders[trip[k]].Items;
+            for (int i = 0; i < items.Length; i++) aisles.Add(s.Map[items[i] * 4 + ((trip[k + 1] >> i) & 1) * 2] + 1);
+        }
+        return aisles;
+    }
 
     /// waiting -> picking -> packing -> packed -> shipped
     public static string[] Status(State s)
@@ -302,14 +347,14 @@ public static class Records
 
     static string Result(State s, PackJob j) => j.End > s.Orders[j.Order].Due ? "late" : "on time";
 
-    static List<PackJob> Jobs(State s)
+    public static List<PackJob> Jobs(State s)
     {
         var jobs = new List<PackJob>(s.Orders.Length);
         Rules.Schedule(s, s.Routes, s.Mach, s.Orders, jobs);
         return jobs;
     }
 
-    static IEnumerable<(int picker, int number, int[] trip, double dist, double start, double end)> Trips(State s)
+    public static IEnumerable<(int picker, int number, int[] trip, double dist, double start, double end)> Trips(State s)
     {
         for (int p = 0; p < s.Routes.Length; p++)
             foreach (var (i, trip, d, start, end) in Rules.Times(s, p, s.Routes[p], s.Orders))

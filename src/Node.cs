@@ -15,9 +15,10 @@ public record Command(string Name, int Arg, int[]? Machines = null);
 public record Packed(int Term, int Version);
 
 /// One laptop. It hosts whatever departments the cluster assigns to it, plus a zone worker.
-public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
+public class Node(ClusterCfg cfg, int me, int threads, Dataset? data, bool goOn)
 {
     readonly Store store = new(me);
+    public Store Saved => store;
     readonly Mesh net = new(cfg, me);
     readonly object voteLock = new();
     readonly SemaphoreSlim commitLock = new(1), workLock = new(1);
@@ -44,8 +45,9 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         Ui.Say("NODE", data != null ? $"data files found: {data.Orders.Length:N0} orders, {data.Items.Length:N0} items ({data.Source})"
                                     : "no data files on this laptop: if it starts the warehouse, orders are generated");
         var (plan, vote) = store.Load();
-        state = plan; term = Math.Max(vote.Term, plan?.Term ?? 0); votedTerm = vote.Voted;
-        if (plan != null) Ui.Say("NODE", $"saved plan read: version {plan.Plan}, {plan.Orders.Length:N0} orders. The newest saved plan of the laptops is used", ConsoleColor.Green);
+        state = goOn ? plan : null; term = Math.Max(vote.Term, plan?.Term ?? 0); votedTerm = vote.Voted;
+        if (plan != null && !goOn) Ui.Say("NODE", "the plan of the last run is not loaded. A new run starts, or the running plan comes from the other laptops");
+        else if (plan != null) Ui.Say("NODE", $"saved plan read: version {plan.Plan}, {plan.Orders.Length:N0} orders. The newest saved plan of the laptops is used", ConsoleColor.Green);
         AppDomain.CurrentDomain.ProcessExit += (_, _) => store.SavePlan(state);
         net.OnLink = (id, up) =>
         {
@@ -400,7 +402,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         if (speed > 0 && Count(state!).Shipped == state!.Orders.Length) return "every order is shipped already. Choose Start again for a new shift";
         var after = await Commit(s => Task.FromResult(s.Speed == speed ? null : new Delta(term, s.Version, "clock speed", s.Sched) { Speed = speed }));
         if (after == null) return "the clock is already in this state";
-        if (speed > 0) searching = true;                                     // the plan is improved while the work goes on
+        if (speed > 0) { searching = true; await SendBeat(); }                                     // the plan is improved while the work goes on
         return speed > 0 ? "the shift is running, and the search improves the trips that have not started" : "the shift is paused";
     }
 
@@ -988,8 +990,9 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             throw new InvalidOperationException(NotYours(dept, Who(now.Hosts[(int)dept])));
         switch (c.Name)
         {
-            case "start": searching = true; return "search started";
-            case "stop": searching = false; lock (focusLock) focus.Clear(); return "search stopped";
+            // Tell the others at once: if this laptop is lost in the next moment, the new coordinator has to go on.
+            case "start": searching = true; await SendBeat(); return "search started";
+            case "stop": searching = false; lock (focusLock) focus.Clear(); await SendBeat(); return "search stopped";
             case "reset": return await StartAgain();
             case "absent": return await SetAbsent(c.Arg, false);
             case "present": return await SetAbsent(0, true);

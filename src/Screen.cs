@@ -12,6 +12,23 @@ public class Screen(Node node)
 
     readonly StringBuilder input = new();
     Item? asking;                                   // a menu item that still needs a number
+    /// An open result page. Pages lie on top of each other: Esc goes back to the one before.
+    sealed class Open(Func<State?> plan, Func<State?, Page> build, Func<int, Open?>? pick, string ask)
+    {
+        State? shown; Page? page;
+        public int Top;
+        public readonly Func<int, Open?>? Pick = pick;
+        public readonly string Ask = ask;
+        public Page Now()
+        {
+            var s = plan();
+            if (page == null || !ReferenceEquals(s, shown)) { page = build(s); shown = s; }   // built again only after a change
+            return page;
+        }
+    }
+
+    readonly Stack<Open> open = new();
+    int room = 10;                                  // table rows that fit on the screen
     bool help;
     string? confirm;                                // a command that waits for y
     string hint = "";
@@ -31,15 +48,21 @@ public class Screen(Node node)
         new(Dept.Picking, "11", "Change coordinator", "handover", "Which laptop takes over", 2),
         v.Plan is { Speed: > 0 } ? new(Dept.Picking, "18", "Pause the shift", "pause")
             : new(Dept.Picking, "18", v.Plan is { Clock: > 0 } ? "Continue the shift" : "Start the shift", "shift", "Warehouse seconds in one real second", 30),
+        new(Dept.Picking, "23", "Show picker trips", "show 2"),
+        new(Dept.Routing, "24", "Show routes", "show 3"),
         new(Dept.Orders, "4", "Send rush orders", "rush", "How many rush orders", 20),
         new(Dept.Orders, "5", "Race for last unit", "race"),
+        new(Dept.Orders, "21", "Show order status", "show 0"),
+        new(Dept.Inventory, "22", "Show stock", "show 1"),
         new(Dept.Packing, "15", "Break machines", "break", "How many packing machines break", 4),
         new(Dept.Packing, "16", "Repair machines", "repair"),
-        new(Dept.Dispatch, "17", "Show trucks", "trucks"),
+        new(Dept.Packing, "25", "Show machines", "show 4"),
+        new(Dept.Dispatch, "17", "Show trucks", "show 5"),
         v.WorkerOn ? new(null, "8", "Stop the worker", "worker off") : new(null, "8", "Start the worker", "worker on"),
         v.Slow ? new(null, "9", "Normal speed", "slow 0") : new(null, "9", "Make worker slow", "slow 3000"),
         v.Cut ? new(null, "10", "Reconnect", "reconnect") : new(null, "10", "Disconnect", "disconnect"),
-        new(null, "12", "Check the plan", "status"),
+        new(null, "20", "Saved plans", "saved"),
+        new(null, "12", "Check the plan", "check"),
         new(null, "13", "Help", "help"),
         new(null, "0", "Quit", "quit")
     ];
@@ -100,14 +123,70 @@ public class Screen(Node node)
     {
         if (help) { help = false; return; }
         hint = "";
+        if (open.Count > 0 && Browse(k)) return;
         if (k.Key == ConsoleKey.Escape) { input.Clear(); asking = null; confirm = null; }
         else if (k.Key == ConsoleKey.Backspace) { if (input.Length > 0) input.Length--; }
         else if (k.Key == ConsoleKey.Enter) { var t = input.ToString().Trim().ToLowerInvariant(); input.Clear(); Enter(t); }
         else if (!char.IsControl(k.KeyChar) && input.Length < 40) input.Append(k.KeyChar);
     }
 
+    /// Keys on a result page.
+    bool Browse(ConsoleKeyInfo k)
+    {
+        var p = open.Peek();
+        switch (k.Key)
+        {
+            case ConsoleKey.UpArrow: p.Top--; break;
+            case ConsoleKey.DownArrow: p.Top++; break;
+            case ConsoleKey.PageUp: p.Top -= room; break;
+            case ConsoleKey.PageDown: p.Top += room; break;
+            case ConsoleKey.Home: p.Top = 0; break;
+            case ConsoleKey.End: p.Top = int.MaxValue / 2; break;
+            case ConsoleKey.Escape when input.Length == 0: open.Pop(); break;
+            default: return false;
+        }
+        return true;
+    }
+
+    void Show(Dept d, Func<State?> plan, string of) => open.Push(new(plan, s =>
+        {
+            if (s == null) return new("NO PLAN YET", ["Wait until the laptops are connected."], "", []);
+            var p = Pages.Of(d, s);
+            return p with { Title = p.Title + of };
+        }, null, d switch { Dept.Orders => "order", Dept.Inventory => "item", Dept.Packing => "machine", Dept.Dispatch => "truck", _ => "picker" }));
+
+    void ShowCheck(Func<State?> plan) => open.Push(new(plan, s => s == null ? new("NO PLAN YET", ["Wait until the laptops are connected."], "", []) : Pages.Check(s), null, ""));
+
+    void ShowSaved()
+    {
+        var saved = node.Saved.History();
+        open.Push(new(() => null, _ => Pages.History(saved), n =>
+        {
+            if (n < 1 || n > saved.Count) return null;
+            var (at, s) = saved[n - 1];
+            return new(() => s, _ => Pages.SavedPlan(at, s), m =>
+            {
+                if (m is < 1 or > 7) return null;
+                if (m == 7) ShowCheck(() => s); else Show(Pages.All[m - 1].dept, () => s, $", saved on {at:dd MMM HH:mm}");
+                return open.Pop();
+            }, "department");
+        }, "plan"));
+    }
+
     void Enter(string t)
     {
+        if (open.Count > 0)
+        {
+            if (t.Length == 0) return;
+            var p = open.Peek(); int at = -1;
+            if (int.TryParse(t, out int n))
+            {
+                if (p.Pick != null) { if (p.Pick(n) is { } next) { open.Push(next); return; } }
+                else if ((at = p.Now().Rows.FindIndex(r => r.Key == n)) >= 0) { p.Top = at; return; }
+            }
+            hint = $"There is no {(p.Ask == "" ? "entry" : p.Ask)} '{t}' here.";
+            return;
+        }
         if (confirm is { } c)
         {
             confirm = null;
@@ -139,6 +218,9 @@ public class Screen(Node node)
     void Do(string command)
     {
         if (command == "help") help = true;
+        else if (command.StartsWith("show ")) Show(Pages.All[command[5] - '0'].dept, () => node.Look().Plan, "");
+        else if (command == "check") ShowCheck(() => node.Look().Plan);
+        else if (command == "saved") ShowSaved();
         else if (command is "quit" or "reset") confirm = command;
         else _ = Task.Run(() => node.Run(command));
     }
@@ -190,6 +272,7 @@ public class Screen(Node node)
         string left = $"WareSync - Laptop {v.Me} ({v.Name})" + (v.Alone ? " - CUT OFF" : v.Coordinator == v.Me ? " - COORDINATOR" : "");
         top.Add(Tint(LaptopColour(v.Me), Fit(left, w - 8)) + $"{DateTime.Now:HH:mm:ss}");
 
+        if (open.Count > 0) return Draw(top, PageLines(open.Peek(), w, h), w, h);
         if (help) top.AddRange(HelpPage(w));
         else
         {
@@ -243,13 +326,34 @@ public class Screen(Node node)
         bottom.Add(C(ConsoleColor.Red, Fit(" " + hint, w)));
         string last = " " + C(ConsoleColor.White, prompt) + input;
 
-        int room = h - top.Count - bottom.Count - 1;
-        if (!help && room > 1)
+        int space = h - top.Count - bottom.Count - 1;
+        if (!help && space > 1)
         {
             top.Add(Rule("EVENTS (newest at the bottom)", w));
-            var lines = events.TakeLast(room).SelectMany(e => EventLines(e, w)).ToList();
-            top.AddRange(lines.TakeLast(room - 1));
+            var lines = events.TakeLast(space).SelectMany(e => EventLines(e, w)).ToList();
+            top.AddRange(lines.TakeLast(space - 1));
         }
+        return Draw(top, (bottom, last), w, h);
+    }
+
+    (List<string> bottom, string last) PageLines(Open o, int w, int h)
+    {
+        var p = o.Now(); var lines = new List<string> { Rule(p.Title, w) };
+        lines.AddRange(p.Summary.Select(x => "   " + Paint(ConsoleColor.Gray, Fit(x, w - 3))));
+        lines.Add(""); lines.Add(C(ConsoleColor.White, Fit(p.Head, w))); lines.Add(new string('-', w));
+        room = Math.Max(1, h - lines.Count - 5);
+        o.Top = Math.Clamp(o.Top, 0, Math.Max(0, p.Rows.Count - room));
+        lines.AddRange(p.Rows.Skip(o.Top).Take(room).Select(r => C(r.Colour, Fit(r.Text, w))));
+        while (lines.Count < h - 4) lines.Add("");
+        lines.Add(new string('-', w));
+        lines.Add(hint.Length > 0 ? C(ConsoleColor.Red, Fit(" " + hint, w)) : Fit(p.Rows.Count > room ? $" Rows {o.Top + 1:N0} to {o.Top + Math.Min(room, p.Rows.Count):N0} of {p.Rows.Count:N0}. Arrow keys, PgUp and PgDn scroll" : "", w));
+        string ask = o.Pick != null ? $"Type the number of a {o.Ask} and press Enter, or Esc to go back: " : o.Ask != "" ? $"Type a number to jump to that {o.Ask}, or Esc to go back: " : "Press Esc to go back ";
+        return (lines, " " + ask + input);
+    }
+
+    static string Draw(List<string> top, (List<string> lines, string last) b, int w, int h)
+    {
+        var bottom = b.lines; string last = b.last;
         while (top.Count < h - bottom.Count - 1) top.Add("");
         if (top.Count > h - bottom.Count - 1) top.RemoveRange(Math.Max(1, h - bottom.Count - 1), top.Count - Math.Max(1, h - bottom.Count - 1));
 
@@ -288,6 +392,8 @@ public class Screen(Node node)
             ("18 Start the shift", "the clock runs and the orders move. Started trips can no longer be changed"),
             ("4  Rush orders", "urgent orders travel through all the departments"),
             ("5  Race", "every laptop orders the same last unit, only one can get it"),
+            ("17, 21 to 25  Show", "a table with the results of a department. It is updated while you look"),
+            ("20 Saved plans", "the plans of earlier runs, with the results of every department"),
             ("6  Pickers absent", "their orders move to the other pickers"),
             ("15 Break machines", "their orders move to the machines that still work"),
             ("8  Stop the worker", "its zone goes to another laptop, its departments stay"),

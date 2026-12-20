@@ -33,6 +33,8 @@ public record State(int Term, int Version, int Horizon, int Machines, int[] Map,
     /// Plan goes up only when the work changes (routes, orders, pickers, machines), Ticks counts the clock updates.
     public int Plan { get; init; } = 1;
     public int Ticks { get; init; }
+    /// When this warehouse was started. A different value means a new run, and the old plan goes to the history.
+    public string Run { get; init; } = "";
     /// The warehouse clock in seconds since the start of the shift, and how many of them pass in a real second (0 = paused).
     public int Clock { get; init; }
     public int Speed { get; init; }
@@ -347,6 +349,6 @@ public static class Rules
           Begun = absent.Select(_ => Array.Empty<int>()).ToArray(), PackAt = orders.Select(_ => -1).ToArray() };
         var sc = Schedule(s, s.Routes, mach, orders) with { Dist = TotalDistance(s, s.Routes) };
         for (int i = 0; i < sc.MachFix.Length; i += 2) mach[sc.MachFix[i]] = sc.MachFix[i + 1];
-        return s with { Sched = sc, Base = sc };
+        return s with { Sched = sc, Base = sc, Run = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}" };
     }
 }

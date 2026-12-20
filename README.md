@@ -8,6 +8,7 @@ Parallel and distributed order planning for a warehouse. C# (.NET 10), no extern
 | `src/Search.cs` | Zone search on several threads, quick repair |
 | `src/Net.cs` | TCP connections and messages |
 | `src/Node.cs` | Departments, coordinator, rounds, failover |
+| `src/Pages.cs` | The result pages of the departments and of saved plans |
 | `src/Store.cs` | Reads the data files, saves the plan and the department files |
 | `src/Screen.cs`, `src/Ui.cs` | The screen, the menu, events and log files |
 | `import_instacart.py` | Makes the data files from the Instacart dataset |
@@ -35,7 +36,11 @@ in `.gitignore`: keep them out of GitHub. Each member should accept the terms on
 ## Saved files
 
 Each laptop writes to `saved/laptopN`. `plan.json` is the whole plan, saved within about a second of a change.
-After a restart the newest saved plan is used. Menu 14 returns to the original orders, for example before a demonstration.
+
+Every start is a new run with the original orders. The plan of the run before goes to `saved/laptopN/history/<date and time>`,
+together with the files of all six departments. Menu 14 does the same without closing the program. Menu 20 opens these plans.
+To go on with the last plan instead, for example after a power cut, start all laptops with `--continue`.
+A single laptop that restarts gets the running plan from the others.
 
 | File | Written by the laptop that runs | Contents |
 |---|---|---|
@@ -85,13 +90,15 @@ A command from another laptop is refused, also by the coordinator.
 
 | Department | Actions |
 |---|---|
-| Picking (coordinator) | 1 Start, 2 stop, 3 compare, 14 start again, 6 and 7 pickers absent or back, 11 change coordinator, 18 start or pause the shift |
-| Orders | 4 Rush orders, 5 race for the last unit |
-| Packing | 15 Break machines, 16 repair machines |
+| Picking (coordinator) | 1 Start, 2 stop, 3 compare, 14 start again, 6 and 7 pickers absent or back, 11 change coordinator, 18 start or pause the shift, 23 show picker trips |
+| Orders | 4 Rush orders, 5 race for the last unit, 21 show order status |
+| Inventory | 22 Show stock |
+| Routing | 24 Show routes |
+| Packing | 15 Break machines, 16 repair machines, 25 show machines |
 | Dispatch | 17 Show trucks |
-| Every laptop | 8 and 9 its own worker, 10 disconnect, 12 check the plan, 13 help, 0 quit |
+| Every laptop | 8 and 9 its own worker, 10 disconnect, 20 saved plans, 12 check the plan, 13 help, 0 quit |
 
-Inventory and Routing have no actions: they answer requests from the other departments.
+The show pages are tables. Scroll with the arrow keys, PgUp and PgDn, type a number to jump to it, and press Esc to go back.
 
 ## The shift
 
@@ -103,7 +110,7 @@ Every order moves through `waiting > picking > packing > packed > shipped`, and 
 - An absent picker finishes the current trip, and only the later trips go to others.
 - Zone workers leave out the trips that could start before their answer is merged.
 - The clock is part of the plan. If the coordinator is lost, the next one goes on from the same time. Without a majority it stands still.
-- After a restart of all laptops the shift is paused.
+- After a restart of all laptops with `--continue` the shift is paused.
 
 The screen shows two numbers. **Plan version** goes up when the work changes: routes, orders, pickers or machines.
 **Clock updates** goes up every second while the shift runs.
