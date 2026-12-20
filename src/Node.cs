@@ -45,7 +45,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
                                     : "no data files on this laptop: if it starts the warehouse, orders are generated");
         var (plan, vote) = store.Load();
         state = plan; term = Math.Max(vote.Term, plan?.Term ?? 0); votedTerm = vote.Voted;
-        if (plan != null) Ui.Say("NODE", $"saved plan read: version {plan.Version}, {plan.Orders.Length:N0} orders. The newest saved plan of the laptops is used", ConsoleColor.Green);
+        if (plan != null) Ui.Say("NODE", $"saved plan read: version {plan.Plan}, {plan.Orders.Length:N0} orders. The newest saved plan of the laptops is used", ConsoleColor.Green);
         AppDomain.CurrentDomain.ProcessExit += (_, _) => store.SavePlan(state);
         net.OnLink = (id, up) =>
         {
@@ -70,7 +70,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         {
             if (IsLeader && state is { } s)
             {
-                Ui.Say("PICKING", $"sending a full copy of the plan (version {s.Version}) to {Who(from)}");
+                Ui.Say("PICKING", $"sending a full copy of the plan (version {s.Plan}) to {Who(from)}");
                 net.Post(from, "full", s);
             }
             return Done(null);
@@ -165,7 +165,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             if (!net.Quorum && !frozen)
             {
                 frozen = true;
-                Ui.Say("PICKING", $"only {net.AliveCount} of {cfg.Nodes.Length} laptops here, no majority: plan frozen at version {state?.Version}, nothing new is accepted", ConsoleColor.Red);
+                Ui.Say("PICKING", $"only {net.AliveCount} of {cfg.Nodes.Length} laptops here, no majority: plan frozen at version {state?.Plan}, nothing new is accepted", ConsoleColor.Red);
             }
             else if (net.Quorum && frozen)
             {
@@ -261,9 +261,11 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         var old = state;
         state = s; mismatches = 0;
         ForgetReserved(s.Done);
-        if (old == null) Ui.Say("NODE", $"received a copy of the warehouse data, plan version {s.Version}");
-        else if (old.Term < s.Term && old.Version >= s.Version) Ui.Say("NODE", $"dropped my unconfirmed version {old.Version}, now at version {s.Version} of term {s.Term}", ConsoleColor.Yellow);
-        else if (old.Version != s.Version) Ui.Say("NODE", $"caught up from plan version {old.Version} to {s.Version}");
+        if (old == null) Ui.Say("NODE", $"received a copy of the warehouse data, plan version {s.Plan}");
+        else if (old.Term < s.Term && old.Version >= s.Version) Ui.Say("NODE", $"dropped my unconfirmed changes, now at plan version {s.Plan} of term {s.Term}", ConsoleColor.Yellow);
+        else if (old.Plan != s.Plan || old.Clock != s.Clock)
+            Ui.Say("NODE", (old.Plan != s.Plan ? $"caught up from plan version {old.Plan} to {s.Plan}" : $"caught up, plan version {s.Plan} is unchanged")
+                + (old.Clock != s.Clock ? $", clock from {Records.T(old.Clock)} to {Records.T(s.Clock)}" : ""));
         AnnounceDepartments(old, s);
         return Done(true);
     }
@@ -458,7 +460,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
     {
         var p = Proposed(Dept.Packing, q);
         var sc = Rules.Schedule(p, p.Routes, p.Mach, p.Orders);
-        Ui.Live("PACKING", $"checked version {p.Version}: {sc.Conflicts:N0} orders wanted a busy or broken machine, {sc.Moved:N0} moved to a free one, {sc.Conflicts - sc.Moved:N0} wait in line");
+        Ui.Live("PACKING", $"checked version {p.Plan}: {sc.Conflicts:N0} orders wanted a busy or broken machine, {sc.Moved:N0} moved to a free one, {sc.Conflicts - sc.Moved:N0} wait in line");
         return sc;
     }
 
@@ -466,7 +468,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
     {
         var p = Proposed(Dept.Routing, q);
         double d = Rules.TotalDistance(p, p.Routes);
-        Ui.Live("ROUTING", $"measured version {p.Version}: {d / 1000:F1} km of walking");
+        Ui.Live("ROUTING", $"measured version {p.Plan}: {d / 1000:F1} km of walking");
         return d;
     }
 
@@ -598,10 +600,10 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         if (after != null)
         {
             Ui.Block(q.Orders.Any(o => o.Items[0] < Rules.RaceItems) ? "RACE FOR THE LAST UNIT" : "NEW ORDERS");
-            Ui.Say("PICKING", $"{q.Orders.Length} order(s) placed with {changed.Count} of {after.Routes.Length} pickers in {t.ElapsedMilliseconds} ms, version {after.Version}: {Ui.Score(after.Sched)}", ConsoleColor.Magenta);
+            Ui.Say("PICKING", $"{q.Orders.Length} order(s) placed with {changed.Count} of {after.Routes.Length} pickers in {t.ElapsedMilliseconds} ms, version {after.Plan}: {Ui.Score(after.Sched)}", ConsoleColor.Magenta);
             Improve(changed);
         }
-        return state!.Version;
+        return state!.Plan;
     }
 
     async Task<string> SetAbsent(int count, bool back)
@@ -637,7 +639,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         });
         if (after == null) return "no picker changed";
         if (back) searching = true;                                          // they have no work yet: share it out again
-        var msg = $"{who.Length} picker(s) {(back ? "came back" : "absent")}, plan repaired in {t.ElapsedMilliseconds} ms, version {after.Version}: {Ui.Score(after.Sched)}";
+        var msg = $"{who.Length} picker(s) {(back ? "came back" : "absent")}, plan repaired in {t.ElapsedMilliseconds} ms, version {after.Plan}: {Ui.Score(after.Sched)}";
         Ui.Block(back ? "PICKERS CAME BACK" : "PICKERS ABSENT");
         Ui.Say("PICKING", msg, ConsoleColor.Magenta);
         Improve(moved);
@@ -723,7 +725,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             catch (Exception e)
             {
                 runName = "live";
-                Ui.Say("PICKING", $"round {round} dropped: {e.Message}. Plan version {state?.Version} stays valid", ConsoleColor.Yellow);
+                Ui.Say("PICKING", $"round {round} dropped: {e.Message}. Plan version {state?.Plan} stays valid", ConsoleColor.Yellow);
                 await Task.Delay(300);
             }
         }
@@ -771,14 +773,14 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             // Without data files on this laptop, the original orders are taken from the plan itself.
             var n = data != null || s.Source == Rules.Generated ? Rules.NewWarehouse(cfg, data) : Rules.StartAgain(s);
             int v = s.Version + 1;
-            n = n with { Term = s.Term, Version = v, Hosts = s.Hosts, Epochs = s.Epochs, Done = s.Done, PickerVer = n.PickerVer.Select(_ => v).ToArray() };
+            n = n with { Term = s.Term, Version = v, Plan = s.Plan + 1, Hosts = s.Hosts, Epochs = s.Epochs, Done = s.Done, PickerVer = n.PickerVer.Select(_ => v).ToArray() };
             lock (voteLock)
             {
                 if (!IsLeader || s.Term != term) throw new IOException("the coordinator has changed");
                 state = n;
             }
             Ui.Block("STARTED AGAIN");
-            Ui.Say("PICKING", $"version {v} from {n.Source}, {n.Orders.Length:N0} orders: {Ui.Score(n.Sched)}", ConsoleColor.Cyan);
+            Ui.Say("PICKING", $"plan version {n.Plan} from {n.Source}, {n.Orders.Length:N0} orders: {Ui.Score(n.Sched)}", ConsoleColor.Cyan);
             if (!await Replicate("full", n)) throw new IOException("the change is not yet on a majority of laptops");
             return "the original orders and the simple starting plan are back";
         }
@@ -968,7 +970,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         });
         if (after == null) return "no machine changed";
         string list = string.Join(", ", who.Select(m => m + 1));
-        var msg = $"machine(s) {list} {(repair ? "repaired" : $"broken, {orders:N0} orders moved to other machines")} in {t.ElapsedMilliseconds} ms, version {after.Version}: {Ui.Score(after.Sched)}";
+        var msg = $"machine(s) {list} {(repair ? "repaired" : $"broken, {orders:N0} orders moved to other machines")} in {t.ElapsedMilliseconds} ms, version {after.Plan}: {Ui.Score(after.Sched)}";
         Ui.Block(repair ? "MACHINES REPAIRED" : "MACHINES BROKEN");
         Ui.Say("PICKING", msg, ConsoleColor.Magenta);
         if (after.Sched.LateOrders > (repair ? 0 : late) && !searching)
@@ -1059,9 +1061,9 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
                     Ui.Block("PLAN CHECK");
                     if (state is { } s)
                     {
-                        Ui.Say("NODE", $"plan version {s.Version}, {s.Orders.Length:N0} orders, {s.Absent.Count(a => a)} pickers absent: {Ui.Score(s.Sched)}");
+                        Ui.Say("NODE", $"plan version {s.Plan}, {s.Orders.Length:N0} orders, {s.Absent.Count(a => a)} pickers absent: {Ui.Score(s.Sched)}");
                         var g = Count(s);
-                        Ui.Say("NODE", $"clock {Records.T(s.Clock)}: {g.Waiting:N0} orders waiting, {g.Picking:N0} picking, {g.Packing:N0} packing, {g.Packed:N0} packed, {g.Shipped:N0} shipped");
+                        Ui.Say("NODE", $"clock {Records.T(s.Clock)} after {s.Ticks:N0} updates: {g.Waiting:N0} orders waiting, {g.Picking:N0} picking, {g.Packing:N0} packing, {g.Packed:N0} packed, {g.Shipped:N0} shipped");
                         bool ok = Rules.Check(s) is null;
                         Ui.Say("NODE", ok ? "VALID: every order planned once, no cart over 5 orders, no negative stock" : "NOT VALID: " + Rules.Check(s), ok ? ConsoleColor.Green : ConsoleColor.Red);
                         Ui.Departments(s, Who);

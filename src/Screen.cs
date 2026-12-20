@@ -204,7 +204,7 @@ public class Screen(Node node)
             top.Add(Rule("PLAN", w));
             if (v.Plan is { } s)
             {
-                top.Add("   " + C(v.StatusColour, Fit(v.Status, 34)) + C(ConsoleColor.DarkGray, "Plan version ") + Fit($"{s.Version}", 9)
+                top.Add("   " + C(v.StatusColour, Fit(v.Status, 34)) + C(ConsoleColor.DarkGray, "Plan version ") + Fit($"{s.Plan}", 9)
                     + C(ConsoleColor.DarkGray, "Orders ") + Fit($"{s.Orders.Length:N0}", 9) + C(ConsoleColor.DarkGray, "Pickers ")
                     + $"{s.Absent.Count(a => !a)}" + (s.Absent.Any(a => a) ? C(ConsoleColor.Yellow, $" ({s.Absent.Count(a => a)} absent)") : ""));
                 top.Add($"   Walking:     {Fit($"{s.Sched.Dist / 1000:F1} km", 12)}(started at {s.Base.Dist / 1000:F1} km)");
@@ -217,7 +217,7 @@ public class Screen(Node node)
             if (v.Plan is { } n && v.Progress is { } g)
             {
                 top.Add("   " + Fit($"Shift clock: {Records.T(n.Clock)}", 27) + (n.Speed > 0 && !v.Alone ? C(ConsoleColor.Green, $"running, {n.Speed}x real time") : n.Clock == 0 ? "not started" : "stopped")
-                    + $"     Trucks left: {g.TrucksGone} of {g.Trucks}");
+                    + $"     Clock updates: {n.Ticks:N0}     Trucks left: {g.TrucksGone} of {g.Trucks}");
                 top.Add($"   Orders:      waiting {g.Waiting:N0} > picking {g.Picking:N0} > packing {g.Packing:N0} > packed {g.Packed:N0} > shipped " + C(ConsoleColor.Green, $"{g.Shipped:N0}"));
             }
 

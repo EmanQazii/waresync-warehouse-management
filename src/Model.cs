@@ -29,6 +29,10 @@ public record State(int Term, int Version, int Horizon, int Machines, int[] Map,
     public string Source { get; init; } = "";
     public bool[] Down { get; init; } = [];        // broken packing machines, empty = none
     public bool IsDown(int machine) => machine < Down.Length && Down[machine];
+    /// Version counts every commit and is used between the laptops. People see these two instead:
+    /// Plan goes up only when the work changes (routes, orders, pickers, machines), Ticks counts the clock updates.
+    public int Plan { get; init; } = 1;
+    public int Ticks { get; init; }
     /// The warehouse clock in seconds since the start of the shift, and how many of them pass in a real second (0 = paused).
     public int Clock { get; init; }
     public int Speed { get; init; }
@@ -272,6 +276,8 @@ public static class Rules
         }
         return s with
         {
+            Plan = s.Plan + (d.Routes != null || d.Mach != null || d.NewOrders != null || d.Absent != null || d.Down != null ? 1 : 0),
+            Ticks = s.Ticks + (d.Clock != null ? 1 : 0),
             Clock = d.Clock ?? s.Clock, Speed = d.Speed ?? s.Speed, Begun = begun, PackAt = packAt,
             Term = d.Term, Version = v, Orders = orders, Mach = mach, Routes = routes, PickerVer = pv, Stock = stock,
             Absent = d.Absent ?? s.Absent, Down = d.Down ?? s.Down, Hosts = d.Hosts ?? s.Hosts, Epochs = d.Epochs ?? s.Epochs, Sched = d.Sched,

@@ -105,6 +105,9 @@ Every order moves through `waiting > picking > packing > packed > shipped`, and 
 - The clock is part of the plan. If the coordinator is lost, the next one goes on from the same time. Without a majority it stands still.
 - After a restart of all laptops the shift is paused.
 
+The screen shows two numbers. **Plan version** goes up when the work changes: routes, orders, pickers or machines.
+**Clock updates** goes up every second while the shift runs.
+
 `compare` needs a plan without started trips: use it before the shift, or after 14 Start again.
 
 ## Demonstration

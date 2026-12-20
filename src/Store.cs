@@ -120,6 +120,7 @@ public class Store(int me)
             if (File.Exists(At("plan.json"))) s = JsonSerializer.Deserialize<State>(File.ReadAllBytes(At("plan.json")));
             if (s != null && s.Begun.Length == 0)                            // saved before there was a clock
                 s = s with { Begun = s.Routes.Select(_ => Array.Empty<int>()).ToArray(), PackAt = s.Orders.Select(_ => -1).ToArray() };
+            if (s is { Ticks: 0, Plan: 1, Version: > 1 }) s = s with { Plan = s.Version };   // saved before the two were counted apart
             if (s != null && (s.Catalog.Length != s.Stock.Length || Rules.Check(s) != null)) throw new InvalidDataException("not a valid plan");
         }
         catch (Exception e)
@@ -129,7 +130,7 @@ public class Store(int me)
             Ui.Say("NODE", $"the saved plan could not be used ({e.Message}), a copy is kept as plan-unreadable.json", ConsoleColor.Red);
         }
         saved = s;
-        if (s != null) Note = $"version {s.Version} in {Folder}";
+        if (s != null) Note = $"plan version {s.Plan}, clock {Records.T(s.Clock)}, in {Folder}";
         return (s, v);
     }
 
@@ -148,7 +149,7 @@ public class Store(int me)
             {
                 Write("plan.json", f => JsonSerializer.Serialize(f, s));
                 saved = s; trouble = null; failed = 0;
-                Note = $"version {s.Version} in {Folder}";
+                Note = $"plan version {s.Plan}, clock {Records.T(s.Clock)}, in {Folder}";
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { if (++failed >= 3) Trouble(e); }   // tried every second
         }
@@ -202,12 +203,12 @@ public static class Records
 
     public static void Write(Dept d, State s, TextWriter w)
     {
-        int v = s.Version;
+        string v = $"{s.Plan},{T(s.Clock)}";
         switch (d)
         {
             case Dept.Orders:
                 var at = Status(s);
-                w.WriteLine("plan_version,order,source_order_id,type,status,number_of_items,due,priority,items");
+                w.WriteLine("plan_version,clock,order,source_order_id,type,status,number_of_items,due,priority,items");
                 foreach (var o in s.Orders)
                     w.WriteLine($"{v},{o.Id},{Ref(o.Ref)},{(o.Id < s.First ? "normal" : "rush")},{at[o.Id]},{o.Items.Length},{T(o.Due)},{o.Weight},{Q(string.Join("; ", o.Items.Select(i => s.Catalog[i].Name)))}");
                 break;
@@ -215,13 +216,13 @@ public static class Records
             case Dept.Inventory:
                 var used = new int[s.Stock.Length];
                 foreach (var o in s.Orders) foreach (int i in o.Items) used[i]++;
-                w.WriteLine("plan_version,item,product_id,name,category,shelf_1,shelf_2,reserved_for_orders,stock_left");
+                w.WriteLine("plan_version,clock,item,product_id,name,category,shelf_1,shelf_2,reserved_for_orders,stock_left");
                 for (int i = 0; i < used.Length; i++)
                     w.WriteLine($"{v},{i},{Ref(s.Catalog[i].Ref)},{Q(s.Catalog[i].Name)},{Q(s.Catalog[i].Group)},{Shelf(s, i, 0)},{Shelf(s, i, 1)},{used[i]},{s.Stock[i]}");
                 break;
 
             case Dept.Picking:
-                w.WriteLine("plan_version,picker,trip,order,item,name,take_from_shelf");
+                w.WriteLine("plan_version,clock,picker,trip,order,item,name,take_from_shelf");
                 foreach (var (p, t, trip, _, _, _) in Trips(s))
                     for (int k = 0; k < trip.Length; k += 2)
                     {
@@ -232,7 +233,7 @@ public static class Records
                 break;
 
             case Dept.Routing:
-                w.WriteLine("plan_version,picker,trip,aisles_in_order,orders,items,walking_m,leaves,returns,status");
+                w.WriteLine("plan_version,clock,picker,trip,aisles_in_order,orders,items,walking_m,leaves,returns,status");
                 foreach (var (p, t, trip, dist, start, end) in Trips(s))
                 {
                     var aisles = new SortedSet<int>();
@@ -246,13 +247,13 @@ public static class Records
                 break;
 
             case Dept.Packing:
-                w.WriteLine("plan_version,machine,order,arrives,waits_s,start,end,due,result,status");
+                w.WriteLine("plan_version,clock,machine,order,arrives,waits_s,start,end,due,result,status");
                 foreach (var j in Jobs(s).OrderBy(j => j.Machine).ThenBy(j => j.Start))
                     w.WriteLine($"{v},{j.Machine + 1},{j.Order},{T(j.Arrive)},{j.Start - j.Arrive:0},{T(j.Start)},{T(j.End)},{T(s.Orders[j.Order].Due)},{Result(s, j)},{(s.PackAt[j.Order] < 0 ? "planned" : j.End <= s.Clock ? "packed" : "packing")}");
                 break;
 
             case Dept.Dispatch:
-                w.WriteLine("plan_version,truck,leaves,order,packed,due,result,status");
+                w.WriteLine("plan_version,clock,truck,leaves,order,packed,due,result,status");
                 foreach (var (truck, leaves, load) in Trucks(s))
                     foreach (var j in load)
                         w.WriteLine($"{v},{truck},{T(leaves)},{j.Order},{T(j.End)},{T(s.Orders[j.Order].Due)},{Result(s, j)},{(Gone(s, leaves) ? "left" : "not yet")}");
