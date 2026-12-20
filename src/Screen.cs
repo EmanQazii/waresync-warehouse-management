@@ -29,6 +29,8 @@ public class Screen(Node node)
         new(Dept.Picking, "6", "Pickers go absent", "absent", "How many pickers", 4),
         new(Dept.Picking, "7", "Pickers come back", "present"),
         new(Dept.Picking, "11", "Change coordinator", "handover", "Which laptop takes over", 2),
+        v.Plan is { Speed: > 0 } ? new(Dept.Picking, "18", "Pause the shift", "pause")
+            : new(Dept.Picking, "18", v.Plan is { Clock: > 0 } ? "Continue the shift" : "Start the shift", "shift", "Warehouse seconds in one real second", 30),
         new(Dept.Orders, "4", "Send rush orders", "rush", "How many rush orders", 20),
         new(Dept.Orders, "5", "Race for last unit", "race"),
         new(Dept.Packing, "15", "Break machines", "break", "How many packing machines break", 4),
@@ -212,6 +214,12 @@ public class Screen(Node node)
                 top.Add("   " + Fit($"Saved here:  {v.Saved}", w - 3));
             }
             else top.Add("   " + C(v.StatusColour, v.Status));
+            if (v.Plan is { } n && v.Progress is { } g)
+            {
+                top.Add("   " + Fit($"Shift clock: {Records.T(n.Clock)}", 27) + (n.Speed > 0 && !v.Alone ? C(ConsoleColor.Green, $"running, {n.Speed}x real time") : n.Clock == 0 ? "not started" : "stopped")
+                    + $"     Trucks left: {g.TrucksGone} of {g.Trucks}");
+                top.Add($"   Orders:      waiting {g.Waiting:N0} > picking {g.Picking:N0} > packing {g.Packing:N0} > packed {g.Packed:N0} > shipped " + C(ConsoleColor.Green, $"{g.Shipped:N0}"));
+            }
 
             top.Add(Rule("WORKING ON THIS LAPTOP", w));
             foreach (var d in v.Here.Append("WORKER"))
@@ -277,6 +285,7 @@ public class Screen(Node node)
             ("Zone worker", "improves the routes of its own group of pickers"),
             ("THE MENU", "shows only what the departments on this laptop can do"),
             ("3  Compare speed", "1 thread, then 1 laptop, then all laptops, from the same starting plan"),
+            ("18 Start the shift", "the clock runs and the orders move. Started trips can no longer be changed"),
             ("4  Rush orders", "urgent orders travel through all the departments"),
             ("5  Race", "every laptop orders the same last unit, only one can get it"),
             ("6  Pickers absent", "their orders move to the other pickers"),

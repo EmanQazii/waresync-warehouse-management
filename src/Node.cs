@@ -6,7 +6,7 @@ namespace WareSync;
 
 public record Heartbeat(int Term, bool Leader, int StateTerm, int Version, int Threads, bool Worker, bool Searching, bool Repairing);
 public record VoteReq(int Term, int StateTerm, int Version, bool Forced);
-public record ZoneTask(long Id, int Round, int Term, int Version, int[] Pickers, int Threads, int Ms);
+public record ZoneTask(long Id, int Round, int Term, int Version, int[] Pickers, int Threads, int Ms, double Until);
 public record ZoneResult(long Id, int Round, SubResult[] Parts);
 public record PriceReq(int Epoch, Delta Change);
 public record OrderReq(string Req, int Origin, Order[] Orders, int Epoch);
@@ -94,12 +94,13 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         _ = Loop(300, SendBeat);
         _ = Loop(150, WatchLeader);
         _ = Loop(300, ManageDepartments);
+        _ = Loop(100, Tick);
         _ = Task.Run(Planner);
         _ = Task.Run(() => Loop(1000, () =>
         {
             var s = state;
             store.SavePlan(s);
-            if (net.Quorum && leader != 0 && !comparing) store.Export(s, searching || repairing);
+            if (net.Quorum && leader != 0 && !comparing) store.Export(s, searching || repairing || s?.Speed > 0);
             return Task.CompletedTask;
         }));
     }
@@ -185,7 +186,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
 
     async Task Elect(bool forced)
     {
-        int t; State? s = state;
+        int t; State? s = state; bool first = !hadLeader;
         lock (voteLock)
         {
             if (IsLeader) return;
@@ -224,11 +225,14 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             }
             var hosts = (int[])s.Hosts.Clone(); var epochs = (int[])s.Epochs.Clone();
             Place(hosts, epochs, false);
+            // After a complete restart nobody expects the clock to run. After a lost coordinator it simply goes on.
+            if (first && s.Speed > 0) s = s with { Speed = 0 };
             var mine = s with { Term = t, Version = s.Version + 1, Hosts = hosts, Epochs = epochs };
             state = mine;
             AnnounceDepartments(s, mine);
             await Replicate("full", mine);
             Ui.Departments(mine, Who);
+            if (mine.Clock > 0) Ui.Say("PICKING", $"the warehouse clock {(mine.Speed > 0 ? "goes on" : "is paused")} at {Records.T(mine.Clock)}");
         }
         finally { commitLock.Release(); }
     }
@@ -279,8 +283,33 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         state = s;
         if (d.Req != null) ForgetReserved([d.Req]);
         AnnounceDepartments(old, s);
-        if (d.Routes != null && s.Hosts[(int)Dept.Packing] == me)
+        if (old.Speed != s.Speed)
+        {
+            Ui.Block("WAREHOUSE CLOCK");
+            Ui.Say("CLOCK", s.Speed > 0 ? $"running from {Records.T(s.Clock)}, {s.Speed} warehouse seconds pass in one real second. Started trips are fixed" : $"stopped at {Records.T(s.Clock)}", ConsoleColor.Green);
+        }
+        if (d.Clock != null) ShowProgress(s);
+        else if (d.Routes != null && s.Hosts[(int)Dept.Packing] == me)
             net.Post(s.Hosts[(int)Dept.Dispatch], "dispatch", new Packed(s.Term, s.Version));
+    }
+
+    (State s, Progress p)? counted;
+
+    /// Where the orders are now. Counted once for each plan version.
+    Progress Count(State s)
+    {
+        if (counted is { } c && ReferenceEquals(c.s, s)) return c.p;
+        var p = Records.Count(s);
+        counted = (s, p);
+        return p;
+    }
+
+    void ShowProgress(State s)
+    {
+        var p = Count(s);
+        if (s.Hosts[(int)Dept.Orders] == me) Ui.Live("ORDERS", $"{p.Waiting:N0} orders wait for a picker, {p.Picking + p.Packing + p.Packed:N0} in work, {p.Shipped:N0} shipped");
+        if (s.Hosts[(int)Dept.Packing] == me) Ui.Live("PACKING", $"{p.Packing:N0} orders at the machines, {p.Packed + p.Shipped:N0} packed, {p.Waiting + p.Picking:N0} still to come");
+        if (s.Hosts[(int)Dept.Dispatch] == me) Ui.Live("DISPATCH", $"{p.TrucksGone} of {p.Trucks} trucks have left with {p.Shipped:N0} orders, {p.Packed:N0} packed orders wait for their truck");
     }
 
     void AnnounceDepartments(State? old, State s)
@@ -322,7 +351,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             if (!net.Quorum) throw new IOException("no majority of laptops, the plan is frozen");
             var d = await make(s);
             if (d == null) return null;
-            if (Rules.Check(Rules.Apply(s, d)) is { } bad) throw new InvalidOperationException("plan rejected: " + bad);
+            if ((Rules.CheckPast(s, d) ?? Rules.Check(Rules.Apply(s, d))) is { } bad) throw new InvalidOperationException("plan rejected: " + bad);
             lock (voteLock)
             {
                 if (!IsLeader || s.Term != term) throw new IOException("the coordinator has changed");
@@ -332,6 +361,45 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             return state;
         }
         finally { commitLock.Release(); }
+    }
+
+    // ---------------------------------------------------------------- the warehouse clock
+    long lastTick;
+
+    /// The coordinator moves the clock. Every step is a normal commit, so all laptops fix the same trips,
+    /// and a new coordinator goes on from the last time that a majority knows.
+    async Task Tick()
+    {
+        if (!IsLeader || !net.Quorum || state is not { Speed: > 0 } seen || seen.Term != term) { lastTick = Now; return; }
+        if (Now - lastTick < 1000) return;
+        State? after;
+        try
+        {
+            after = await Commit(s =>
+            {
+                if (s.Speed == 0) return Task.FromResult<Delta?>(null);
+                int step = (int)(s.Speed * Math.Min(Now - lastTick, 3000) / 1000);
+                lastTick = Now;
+                return Task.FromResult<Delta?>(new Delta(term, s.Version, "clock", s.Sched) { Clock = s.Clock + step });
+            });
+        }
+        catch (IOException) { return; }                                      // a laptop was just lost: the clock waits
+        if (after == null || Count(after).Shipped < after.Orders.Length) return;
+        after = await Commit(s => Task.FromResult<Delta?>(s.Speed > 0 && Count(s).Shipped == s.Orders.Length ? new Delta(term, s.Version, "shift done", s.Sched) { Speed = 0 } : null));
+        if (after == null) return;
+        searching = false;
+        Ui.Block("SHIFT FINISHED");
+        Ui.Say("PICKING", $"all {after.Orders.Length:N0} orders are shipped: {Ui.Score(after.Sched)}", ConsoleColor.Green);
+    }
+
+    async Task<string> SetClock(int speed)
+    {
+        if (comparing || compareSec > 0) return "a comparison is running, try again when it is finished";
+        if (speed > 0 && Count(state!).Shipped == state!.Orders.Length) return "every order is shipped already. Choose Start again for a new shift";
+        var after = await Commit(s => Task.FromResult(s.Speed == speed ? null : new Delta(term, s.Version, "clock speed", s.Sched) { Speed = speed }));
+        if (after == null) return "the clock is already in this state";
+        if (speed > 0) searching = true;                                     // the plan is improved while the work goes on
+        return speed > 0 ? "the shift is running, and the search improves the trips that have not started" : "the shift is paused";
     }
 
     // ---------------------------------------------------------------- departments move when their laptop is lost
@@ -405,7 +473,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
     long dispatchShown;
     Task<object?> OnPacked(int from, Packed p)
     {
-        if (state is { } s && s.Hosts[(int)Dept.Dispatch] == me && s.Term == p.Term && Now - dispatchShown > 1000)
+        if (state is { } s && s.Hosts[(int)Dept.Dispatch] == me && s.Term == p.Term && s.Speed == 0 && Now - dispatchShown > 1000)
         {
             dispatchShown = Now;
             var (trucks, n) = Rules.Shipments(s);
@@ -521,7 +589,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             var units = Units(q.Orders);
             if (units.Any(u => s.Stock[u.Key] < u.Value)) throw new InvalidOperationException("stock is no longer there");
             int n = s.Orders.Length;
-            var add = q.Orders.Select((o, i) => o with { Id = n + i, Due = o.Due > 0 ? o.Due : s.Horizon / 4 }).ToArray();
+            var add = q.Orders.Select((o, i) => o with { Id = n + i, Due = o.Due > s.Clock ? o.Due : s.Clock + s.Horizon / 4 }).ToArray();
             var view = s with { Orders = [.. s.Orders, .. add] };
             var routes = ZoneSearch.Insert(view, s.Routes, s.Absent, add.Select(o => o.Id));
             changed = routes.Keys;
@@ -558,11 +626,12 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             foreach (int p in who)
             {
                 absent[p] = !back;
-                foreach (var trip in routes[p]) for (int k = 0; k < trip.Length; k += 2) loose.Add(trip[k]);
-                routes[p] = [];
+                int kept = s.Begun[p].Length;                                // a started trip is finished first
+                foreach (var trip in routes[p].Skip(kept)) for (int k = 0; k < trip.Length; k += 2) loose.Add(trip[k]);
+                routes[p] = routes[p][..kept];
             }
             var changed = ZoneSearch.Insert(s, routes, absent, loose);
-            foreach (int p in who) changed.TryAdd(p, []);
+            foreach (int p in who) changed.TryAdd(p, routes[p]);
             moved = changed.Keys;
             return await Price(s, new Delta(term, s.Version, "pickers changed", s.Sched) { Absent = absent, Routes = changed });
         });
@@ -593,7 +662,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
                 net.Post(from, "result", new ZoneResult(t.Id, t.Round, []));
                 return null;
             }
-            var parts = await Task.Factory.StartNew(() => ZoneSearch.RunParallel(s, t.Pickers, t.Threads, t.Ms, (int)t.Id), TaskCreationOptions.LongRunning);
+            var parts = await Task.Factory.StartNew(() => ZoneSearch.RunParallel(s, t.Pickers, t.Threads, t.Ms, (int)t.Id, t.Until), TaskCreationOptions.LongRunning);
             if (slowMs > 0) await Task.Delay(slowMs);
             if (!workerOn) return null;
             Ui.Live("WORKER", $"round {t.Round}: {t.Pickers.Length} pickers on {parts.Length} thread(s), tried {parts.Sum(p => p.Tried):N0} moves, kept {parts.Sum(p => p.Kept):N0}");
@@ -632,6 +701,13 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
                     quiet = 0; bool small;
                     lock (focusLock) small = focus.Count > 0;
                     if (small) await SearchNearby(); else await Task.Delay(100);
+                    continue;
+                }
+                if (s.Clock > 0 && Enumerable.Range(0, s.Routes.Length).All(p => s.Begun[p].Length == s.Routes[p].Length))
+                {
+                    searching = false;
+                    Ui.Block("SEARCH FINISHED");
+                    Ui.Say("PICKING", $"every trip has started, nothing is left to improve: {Ui.Score(s.Sched)}", ConsoleColor.Green);
                     continue;
                 }
                 double before = s.Sched.Score;
@@ -728,7 +804,9 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         int total = threadsOf.Values.Sum(), given = 0, used = 0;
         void Give(int node, int[] zone, int time)
         {
-            var t = new ZoneTask(Interlocked.Increment(ref taskId), r, s.Term, s.Version, zone, threadsOf[node], time);
+            // While the clock runs, trips that could start before the answer is merged are not given away.
+            var c = state!; double until = c.Clock + (c.Speed > 0 ? c.Speed * (time + 1200) / 1000.0 : 0);
+            var t = new ZoneTask(Interlocked.Increment(ref taskId), r, s.Term, s.Version, zone, threadsOf[node], time, until);
             tasks[t.Id] = (node, t, Now + time + 900); open[t.Id] = 0;
             net.Post(node, "task", t);
         }
@@ -773,7 +851,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             foreach (var (node, res) in results) foreach (var p in res.Parts)
                 {
                     if (p.Routes.Count == 0) continue;
-                    if (p.Pickers.Any(k => cur.PickerVer[k] > s.Version || cur.Absent[k])) { clashes++; continue; }
+                    if (p.Pickers.Any(k => cur.PickerVer[k] > s.Version || cur.Absent[k]) || p.Routes.Any(x => !Rules.KeepsStarted(cur, x.Key, x.Value))) { clashes++; continue; }
                     good.Add((node, p));
                 }
             if (good.Count == 0) return null;
@@ -866,6 +944,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
     {
         ["start"] = Dept.Picking, ["stop"] = Dept.Picking, ["compare"] = Dept.Picking, ["reset"] = Dept.Picking,
         ["absent"] = Dept.Picking, ["present"] = Dept.Picking, ["handover"] = Dept.Picking,
+        ["shift"] = Dept.Picking, ["pause"] = Dept.Picking,
         ["rush"] = Dept.Orders, ["race"] = Dept.Orders,
         ["break"] = Dept.Packing, ["repair"] = Dept.Packing,
         ["trucks"] = Dept.Dispatch
@@ -884,7 +963,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
                          : broken.Where(m => m >= 0 && m < down.Length && !down[m]).Distinct().Take(Math.Max(0, down.Count(d => !d) - 2)).ToArray();
             if (who.Length == 0) return null;                                // two machines always keep working
             foreach (int m in who) down[m] = !repair;
-            late = s.Sched.LateOrders; orders = repair ? 0 : s.Mach.Count(m => who.Contains(m));
+            late = s.Sched.LateOrders; orders = repair ? 0 : s.Orders.Count(o => s.PackAt[o.Id] < 0 && who.Contains(s.Mach[o.Id]));
             return await Price(s, new Delta(term, s.Version, "machines changed", s.Sched) { Down = down });
         });
         if (after == null) return "no machine changed";
@@ -914,6 +993,9 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             case "present": return await SetAbsent(0, true);
             case "break": return await SetMachines(c.Machines ?? [], false);
             case "repair": return await SetMachines([], true);
+            case "shift": return await SetClock(Math.Clamp(c.Arg, 1, 120));
+            case "pause": return await SetClock(0);
+            case "compare" when now.Clock > 0: return "the shift has started, and started trips cannot be taken back. Choose Start again first";
             case "compare": compareSec = Math.Clamp(c.Arg, 3, 120); return "comparison started, the result appears on the coordinator's screen";
             case "race":
                 int item = Array.FindIndex(state!.Stock, 0, Rules.RaceItems, q => q == 1);
@@ -948,7 +1030,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
             : comparing ? ("COMPARING SPEED", ConsoleColor.Cyan)
             : searching ? ("SEARCHING for a better plan", ConsoleColor.Green) : repairing ? ("SMALL SEARCH, changed pickers", ConsoleColor.Green) : ("READY, search is not running", ConsoleColor.Gray);
         var here = s == null ? [] : Enum.GetValues<Dept>().Where(d => s.Hosts[(int)d] == me).Select(Ui.Name).ToArray();
-        return new View(me, Cfg(me).Name, lead, term, alone, text, colour, rows, here, s, workerOn, slowMs > 0, net.Cut, store.Note);
+        return new View(me, Cfg(me).Name, lead, term, alone, text, colour, rows, here, s, workerOn, slowMs > 0, net.Cut, store.Note, s == null ? null : Count(s));
     }
 
     public async Task Run(string line)
@@ -957,7 +1039,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
         if (w.Length == 0) return;
         int arg = 0;
         // Typing over scrolling text can join two commands, such as "rush 10rush 10": refuse it, do not guess.
-        if (w.Length > 2 || (w[0] is "rush" or "absent" or "compare" or "break" or "slow" or "handover" && (w.Length != 2 || !int.TryParse(w[1], out arg) || arg < 0)))
+        if (w.Length > 2 || (w[0] is "rush" or "absent" or "compare" or "break" or "shift" or "slow" or "handover" && (w.Length != 2 || !int.TryParse(w[1], out arg) || arg < 0)))
         {
             Ui.Say("NODE", $"'{line.Trim()}' was not understood, nothing was done. Example: rush 10", ConsoleColor.Yellow);
             return;
@@ -978,6 +1060,8 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
                     if (state is { } s)
                     {
                         Ui.Say("NODE", $"plan version {s.Version}, {s.Orders.Length:N0} orders, {s.Absent.Count(a => a)} pickers absent: {Ui.Score(s.Sched)}");
+                        var g = Count(s);
+                        Ui.Say("NODE", $"clock {Records.T(s.Clock)}: {g.Waiting:N0} orders waiting, {g.Picking:N0} picking, {g.Packing:N0} packing, {g.Packed:N0} packed, {g.Shipped:N0} shipped");
                         bool ok = Rules.Check(s) is null;
                         Ui.Say("NODE", ok ? "VALID: every order planned once, no cart over 5 orders, no negative stock" : "NOT VALID: " + Rules.Check(s), ok ? ConsoleColor.Green : ConsoleColor.Red);
                         Ui.Departments(s, Who);
@@ -986,7 +1070,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
                     break;
                 case "rush":
                     int h = state?.Horizon ?? 4000, count = Math.Clamp(arg, 1, 200); var r = Random.Shared;
-                    await Submit(Enumerable.Range(0, count).Select(_ => Rules.RandomOrder(r, state?.Stock.Length ?? 800, -1, r.Next(h / 6, h / 3), 5)).ToArray(), $"{count} rush order(s)");
+                    await Submit(Enumerable.Range(0, count).Select(_ => Rules.RandomOrder(r, state?.Stock.Length ?? 800, -1, (state?.Clock ?? 0) + r.Next(h / 6, h / 3), 5)).ToArray(), $"{count} rush order(s)");
                     break;
                 case "worker":
                     workerOn = !(w.Length > 1 && w[1] == "off");
@@ -1016,7 +1100,7 @@ public class Node(ClusterCfg cfg, int me, int threads, Dataset? data)
                     Ui.Block(w[0] == "break" ? "MACHINES BROKEN" : "MACHINES REPAIRED");
                     Ui.Say("PACKING", told, ConsoleColor.Yellow);
                     break;
-                case "start" or "stop" or "absent" or "present" or "compare" or "race" or "handover" or "reset":
+                case "shift" or "pause" or "start" or "stop" or "absent" or "present" or "compare" or "race" or "handover" or "reset":
                     bool here = IsLeader;
                     var answer = await net.Call<string>(leader, "cmd", new Command(w[0], arg), 10000);
                     if (!here || w[0] is not ("absent" or "present")) Ui.Say("NODE", answer);   // the coordinator has already shown it

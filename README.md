@@ -85,13 +85,27 @@ A command from another laptop is refused, also by the coordinator.
 
 | Department | Actions |
 |---|---|
-| Picking (coordinator) | 1 Start, 2 stop, 3 compare, 14 start again, 6 and 7 pickers absent or back, 11 change coordinator |
+| Picking (coordinator) | 1 Start, 2 stop, 3 compare, 14 start again, 6 and 7 pickers absent or back, 11 change coordinator, 18 start or pause the shift |
 | Orders | 4 Rush orders, 5 race for the last unit |
 | Packing | 15 Break machines, 16 repair machines |
 | Dispatch | 17 Show trucks |
 | Every laptop | 8 and 9 its own worker, 10 disconnect, 12 check the plan, 13 help, 0 quit |
 
 Inventory and Routing have no actions: they answer requests from the other departments.
+
+## The shift
+
+Menu 18 starts the warehouse clock. At the default speed, 30 warehouse seconds pass in one real second.
+Every order moves through `waiting > picking > packing > packed > shipped`, and the search goes on improving the rest.
+
+- A trip that has started is fixed, and so is an order whose packing has started. The coordinator rejects any change to them.
+- A rush order can only join a trip that has not started yet, or gets a new trip.
+- An absent picker finishes the current trip, and only the later trips go to others.
+- Zone workers leave out the trips that could start before their answer is merged.
+- The clock is part of the plan. If the coordinator is lost, the next one goes on from the same time. Without a majority it stands still.
+- After a restart of all laptops the shift is paused.
+
+`compare` needs a plan without started trips: use it before the shift, or after 14 Start again.
 
 ## Demonstration
 
@@ -104,6 +118,7 @@ Inventory and Routing have no actions: they answer requests from the other depar
 | 5 | 5 Race for the last unit | 1 | Three laptops want the last unit, only one gets it |
 | 6 | 6 Pickers go absent | 2 | Plan repaired, outdated worker results dropped |
 | 6b | 15 Break machines, 17 Show trucks, 16 Repair | 3 | Packing moves the orders to other machines |
+| 6c | 18 Start the shift | 2 | Planning goes on while orders are picked, packed and shipped |
 | 7 | 8 Stop the worker, then 8 again | 3 | Zone moves, departments stay |
 | 8 | 9 Make the worker slow, then 9 again | 1 | Late answer refused |
 | 9 | Wi-Fi off, then on | 3 | Packing and Dispatch move, then return |
@@ -157,4 +172,4 @@ If more than a quarter of the pickers changed, the whole plan is searched.
 - If two laptops are lost together the plan freezes. If all stop at the same moment, the last second may be missing.
 - Packing and Routing check the whole plan after every change, also after a small one. This is calculation, not search.
 - `worker off` pauses the zone worker inside the WareSync process. The worker is not a separate program.
-- The plan is simulated: pickers do not move in real time.
+- The shift is simulated: every trip and every packing job takes exactly its planned time.

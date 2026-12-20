@@ -95,6 +95,7 @@ public class Store(int me)
     State? saved, exported;
     long exportedAt;
     string? trouble, openFile;
+    int failed;
     public string Note { get; private set; } = "nothing yet";
 
     string At(string name) => Path.Combine(Folder, name);
@@ -104,7 +105,9 @@ public class Store(int me)
     {
         Directory.CreateDirectory(Folder);
         using (var f = File.Create(At(name + ".tmp"))) { body(f); f.Flush(true); }
-        File.Move(At(name + ".tmp"), At(name), true);
+        for (int attempt = 1; ; attempt++)                                   // a virus scanner may hold the old file for a moment
+            try { File.Move(At(name + ".tmp"), At(name), true); return; }
+            catch (Exception e) when (attempt < 5 && (e is IOException or UnauthorizedAccessException)) { Thread.Sleep(40); }
     }
 
     public (State? plan, Vote vote) Load()
@@ -115,6 +118,8 @@ public class Store(int me)
         try
         {
             if (File.Exists(At("plan.json"))) s = JsonSerializer.Deserialize<State>(File.ReadAllBytes(At("plan.json")));
+            if (s != null && s.Begun.Length == 0)                            // saved before there was a clock
+                s = s with { Begun = s.Routes.Select(_ => Array.Empty<int>()).ToArray(), PackAt = s.Orders.Select(_ => -1).ToArray() };
             if (s != null && (s.Catalog.Length != s.Stock.Length || Rules.Check(s) != null)) throw new InvalidDataException("not a valid plan");
         }
         catch (Exception e)
@@ -142,10 +147,10 @@ public class Store(int me)
             try
             {
                 Write("plan.json", f => JsonSerializer.Serialize(f, s));
-                saved = s; trouble = null;
+                saved = s; trouble = null; failed = 0;
                 Note = $"version {s.Version} in {Folder}";
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Trouble(e); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { if (++failed >= 3) Trouble(e); }   // tried every second
         }
     }
 
@@ -184,10 +189,13 @@ public class Store(int me)
     }
 }
 
+/// Where the orders are at the current time of the warehouse clock.
+public record Progress(int Waiting, int Picking, int Packing, int Packed, int Shipped, int Trucks, int TrucksGone);
+
 /// What each department keeps about the plan, as a table. Times count from the start of the shift.
 public static class Records
 {
-    static string T(double s) => TimeSpan.FromSeconds(Math.Round(s)).ToString(@"hh\:mm\:ss");
+    public static string T(double s) => TimeSpan.FromSeconds(Math.Round(s)).ToString(@"hh\:mm\:ss");
     static string Q(string s) => s.AsSpan().IndexOfAny(",\"\n") >= 0 ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
     static string Ref(int n) => n > 0 ? $"{n}" : "";
     static string Shelf(State s, int item, int second) => $"A{s.Map[item * 4 + second * 2] + 1:00}-{s.Map[item * 4 + second * 2 + 1]:00}";
@@ -198,9 +206,10 @@ public static class Records
         switch (d)
         {
             case Dept.Orders:
-                w.WriteLine("plan_version,order,source_order_id,type,number_of_items,due,priority,items");
+                var at = Status(s);
+                w.WriteLine("plan_version,order,source_order_id,type,status,number_of_items,due,priority,items");
                 foreach (var o in s.Orders)
-                    w.WriteLine($"{v},{o.Id},{Ref(o.Ref)},{(o.Id < s.First ? "normal" : "rush")},{o.Items.Length},{T(o.Due)},{o.Weight},{Q(string.Join("; ", o.Items.Select(i => s.Catalog[i].Name)))}");
+                    w.WriteLine($"{v},{o.Id},{Ref(o.Ref)},{(o.Id < s.First ? "normal" : "rush")},{at[o.Id]},{o.Items.Length},{T(o.Due)},{o.Weight},{Q(string.Join("; ", o.Items.Select(i => s.Catalog[i].Name)))}");
                 break;
 
             case Dept.Inventory:
@@ -223,7 +232,7 @@ public static class Records
                 break;
 
             case Dept.Routing:
-                w.WriteLine("plan_version,picker,trip,aisles_in_order,orders,items,walking_m,leaves,returns");
+                w.WriteLine("plan_version,picker,trip,aisles_in_order,orders,items,walking_m,leaves,returns,status");
                 foreach (var (p, t, trip, dist, start, end) in Trips(s))
                 {
                     var aisles = new SortedSet<int>();
@@ -232,23 +241,42 @@ public static class Records
                         var items = s.Orders[trip[k]].Items;
                         for (int i = 0; i < items.Length; i++) aisles.Add(s.Map[items[i] * 4 + ((trip[k + 1] >> i) & 1) * 2] + 1);
                     }
-                    w.WriteLine($"{v},{p},{t},{string.Join(" ", aisles)},{trip.Length / 2},{Rules.Picks(s.Orders, trip)},{dist:0},{T(start)},{T(end)}");
+                    w.WriteLine($"{v},{p},{t},{string.Join(" ", aisles)},{trip.Length / 2},{Rules.Picks(s.Orders, trip)},{dist:0},{T(start)},{T(end)},{(t > s.Begun[p - 1].Length ? "planned" : end <= s.Clock ? "finished" : "walking")}");
                 }
                 break;
 
             case Dept.Packing:
-                w.WriteLine("plan_version,machine,order,arrives,waits_s,start,end,due,result");
+                w.WriteLine("plan_version,machine,order,arrives,waits_s,start,end,due,result,status");
                 foreach (var j in Jobs(s).OrderBy(j => j.Machine).ThenBy(j => j.Start))
-                    w.WriteLine($"{v},{j.Machine + 1},{j.Order},{T(j.Arrive)},{j.Start - j.Arrive:0},{T(j.Start)},{T(j.End)},{T(s.Orders[j.Order].Due)},{Result(s, j)}");
+                    w.WriteLine($"{v},{j.Machine + 1},{j.Order},{T(j.Arrive)},{j.Start - j.Arrive:0},{T(j.Start)},{T(j.End)},{T(s.Orders[j.Order].Due)},{Result(s, j)},{(s.PackAt[j.Order] < 0 ? "planned" : j.End <= s.Clock ? "packed" : "packing")}");
                 break;
 
             case Dept.Dispatch:
-                w.WriteLine("plan_version,truck,leaves,order,packed,due,result");
+                w.WriteLine("plan_version,truck,leaves,order,packed,due,result,status");
                 foreach (var (truck, leaves, load) in Trucks(s))
                     foreach (var j in load)
-                        w.WriteLine($"{v},{truck},{T(leaves)},{j.Order},{T(j.End)},{T(s.Orders[j.Order].Due)},{Result(s, j)}");
+                        w.WriteLine($"{v},{truck},{T(leaves)},{j.Order},{T(j.End)},{T(s.Orders[j.Order].Due)},{Result(s, j)},{(Gone(s, leaves) ? "left" : "not yet")}");
                 break;
         }
+    }
+
+    static bool Gone(State s, double leaves) => s.Clock > 0 && leaves <= s.Clock;
+
+    /// waiting -> picking -> packing -> packed -> shipped
+    public static string[] Status(State s)
+    {
+        var at = new string[s.Orders.Length];
+        foreach (var (_, leaves, load) in Trucks(s))
+            foreach (var j in load)
+                at[j.Order] = Gone(s, leaves) ? "shipped" : s.Clock == 0 || j.Leave >= s.Clock ? "waiting" : j.Arrive > s.Clock ? "picking" : j.End > s.Clock ? "packing" : "packed";
+        return at;
+    }
+
+    public static Progress Count(State s)
+    {
+        var n = Status(s).GroupBy(x => x).ToDictionary(g => g.Key, g => g.Count()); var trucks = Trucks(s).ToList();
+        return new(n.GetValueOrDefault("waiting"), n.GetValueOrDefault("picking"), n.GetValueOrDefault("packing"), n.GetValueOrDefault("packed"),
+                   n.GetValueOrDefault("shipped"), trucks.Count, trucks.Count(t => Gone(s, t.leaves)));
     }
 
     /// Orders due in the same 15 minutes, 40 to a truck. A truck waits for its last order.
@@ -267,7 +295,7 @@ public static class Records
         var late = all.Where(t => t.late > 0).OrderByDescending(t => t.late).ToList();
         yield return $"{all.Count} trucks, {s.Orders.Length:N0} orders, {late.Sum(t => t.late):N0} late" + (late.Count > 0 ? $" on {late.Count} trucks. The worst ones:" : ". The first ones:");
         foreach (var t in (late.Count > 0 ? late : all).Take(6))
-            yield return $"  truck {t.truck,2} leaves at {T(t.leaves)} with {t.load.Length,2} orders, {t.late,2} late";
+            yield return $"  truck {t.truck,2} leaves at {T(t.leaves)} with {t.load.Length,2} orders, {t.late,2} late{(Gone(s, t.leaves) ? ", has left" : "")}";
         yield return "the full list is in dispatch.csv";
     }
 
@@ -283,15 +311,7 @@ public static class Records
     static IEnumerable<(int picker, int number, int[] trip, double dist, double start, double end)> Trips(State s)
     {
         for (int p = 0; p < s.Routes.Length; p++)
-        {
-            double t = 0;
-            for (int i = 0; i < s.Routes[p].Length; i++)
-            {
-                var trip = s.Routes[p][i];
-                double d = Rules.TripDist(s.Map, s.Orders, trip), end = t + Rules.TripTime(d, Rules.Picks(s.Orders, trip));
-                yield return (p + 1, i + 1, trip, d, t, end);
-                t = end;
-            }
-        }
+            foreach (var (i, trip, d, start, end) in Rules.Times(s, p, s.Routes[p], s.Orders))
+                yield return (p + 1, i + 1, trip, d, start, end);
     }
 }
